@@ -1439,7 +1439,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 20261213           # 构建号：检查更新用它比大小（每次发新版必须调大）
+APP_BUILD = 20261214           # 构建号：检查更新用它比大小（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -4499,6 +4499,19 @@ class Pet(tk.Tk, RoundWin):
         except Exception:
             pass
 
+    def _cd_icon(self, row, text, color, cmd, tip):
+        """小模块图标：20px 基准、随字体倍率缩放，与便签图标同一套尺寸。"""
+        box = tk.Frame(row, bg=BG, width=fpx(20), height=fpx(20))
+        box.pack(side="right", padx=(0, px(2)))
+        box.pack_propagate(0)
+        lab = tk.Label(box, text=text, bg=BG, fg=color, cursor="hand2",
+                       font=_font(12))
+        lab.pack(fill="both", expand=True)
+        lab.bind("<Button-1>", lambda e: cmd())
+        lab._no_drag = True
+        Tooltip(lab, tip)
+        return lab
+
     def _render_countdown(self, parent, c, big):
         row = tk.Frame(parent, bg=BG, height=px(34) if big else px(26))
         row.pack(fill="x", pady=(0, px(2)))
@@ -4519,13 +4532,16 @@ class Pet(tk.Tk, RoundWin):
         # side=right 是先靠右的排最右：依次 pack ✕、↻、原时长、状态，
         # 视觉左到右才是「已完成 → 原时长 → 重复 → 删除」。
         # 大小模块都要有删除按钮；side=right 先 pack 的排最右
-        # 紧凑小模块里图标偏小，调大一档，仍随字体倍率缩放
-        dele = tk.Label(row, text="✕", bg=BG, fg=SUB, cursor="hand2",
-                        font=_font(FS["small"] if big else FS["head"]))
-        dele.pack(side="right", padx=(0, px(2)))
-        dele.bind("<Button-1>", lambda e: self._countdown_delete(c))
-        dele._no_drag = True
-        Tooltip(dele, "删除倒计时")
+        if big:
+            dele = tk.Label(row, text="✕", bg=BG, fg=SUB, cursor="hand2",
+                            font=_font(FS["small"]))
+            dele.pack(side="right", padx=(0, px(2)))
+            dele.bind("<Button-1>", lambda e: self._countdown_delete(c))
+            dele._no_drag = True
+            Tooltip(dele, "删除倒计时")
+        else:
+            dele = self._cd_icon(row, "✕", SUB,
+                                 lambda: self._countdown_delete(c), "删除倒计时")
         if fired:
             # 到点才出现「重复」：一键按原时长重开，不用再次填写时长
             if big:
@@ -4535,11 +4551,8 @@ class Pet(tk.Tk, RoundWin):
                                  surface=BG, font=_font(FS["small"]))
                 rep.pack(side="right", padx=(0, px(4)))
             else:
-                rep = tk.Label(row, text="↻", bg=BG, fg=ACCENT_C, cursor="hand2",
-                               font=_font(FS["head"]))
-                rep.pack(side="right", padx=(0, px(3)))
-                rep.bind("<Button-1>", lambda e: self._restart_countdown(c))
-                Tooltip(rep, "重新开始倒计时")
+                rep = self._cd_icon(row, "↻", ACCENT_C,
+                                    lambda: self._restart_countdown(c), "重新开始倒计时")
             rep._no_drag = True
             # 到点后显示这条倒计时原本设的几分几秒，不是写死的 00 : 00
             try:
