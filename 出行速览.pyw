@@ -1362,7 +1362,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v4"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 20261208           # 构建号：检查更新用它比大小（每次发新版必须调大）
+APP_BUILD = 20261209           # 构建号：检查更新用它比大小（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -2013,7 +2013,7 @@ class FlatButton(tk.Canvas):
 
     def __init__(self, master, text="", command=None, width=64, height=28,
                  bg=ACCENT, fg="#FFFFFF", hover=None, radius=8, font=None,
-                 surface=BG):
+                 surface=BG, badge=False):
         # surface = 按钮所在背景色：圆角外露出的四角用 surface 填充，和背景融为一体
         # （之前用按钮自身色当底色，结果四角也是按钮色 -> 看起来是方块）。
         # surface 可以是「按按钮高度取渐变色」的函数（标题栏按钮用），
@@ -2034,6 +2034,7 @@ class FlatButton(tk.Canvas):
         self.fg = fg
         self.radius = radius
         self.text = text
+        self.badge = bool(badge)
         self.font = font or _font(FS["small"])
         self.surface = surface
         self._cur = bg
@@ -2058,6 +2059,14 @@ class FlatButton(tk.Canvas):
 
     def set_text(self, text):
         self.text = text
+        try:
+            self._draw()
+        except Exception:
+            pass
+
+    def set_badge(self, on):
+        """右上角小红点：有新版时点亮，无新版时熄灭。"""
+        self.badge = bool(on)
         try:
             self._draw()
         except Exception:
@@ -2116,6 +2125,11 @@ class FlatButton(tk.Canvas):
             self.create_polygon(round_polygon(1, 1, w - 1, h - 1, self.radius),
                                 fill=self._cur, outline="", smooth=1)
             self.create_text(w // 2, h // 2, text=self.text, fill=self.fg, font=self.font)
+            if self.badge:
+                r = px(5)
+                bx, by = w - r - px(3), r + px(2)
+                self.create_oval(bx - r, by - r, bx + r, by + r,
+                                 fill="#FF4D4F", outline="#FFFFFF", width=1)
         except Exception:
             pass
 
@@ -2495,6 +2509,7 @@ class SettingsWin(tk.Toplevel, RoundWin):
         self._init_win(w, h, "设置", pos=(x, y), close_cmd=self.destroy)
         self._build()
         pop_in(self, level=alpha_level(pet))
+        self.after(120, self._silent_badge_check)
 
     def _build(self):
         pet = self.pet
@@ -2617,13 +2632,53 @@ class SettingsWin(tk.Toplevel, RoundWin):
         # 底部：检查更新（次按钮） / 完成（主按钮），同一行平行
         rb = tk.Frame(body, bg=BG)
         rb.pack(fill="x", padx=pad, pady=(px(16), px(6)))
-        FlatButton(rb, "检查更新", command=self._check_update, width=px(120), height=px(30),
+        self._update_btn = FlatButton(rb, "检查更新", command=self._check_update,
+                   width=px(120), height=px(30),
                    bg=_mix(ACCENT_C, BG, 0.86), hover=_mix(ACCENT_C, BG, 0.74),
                    fg=ACCENT_C, radius=px(8), surface=BG,
-                   font=_font(FS["head"])).pack(side="left")
+                   font=_font(FS["head"]))
+        self._update_btn.pack(side="left")
         FlatButton(rb, "完成", command=self.destroy, width=px(120), height=px(30),
                    bg=ACCENT_C, hover=_mix(ACCENT_C, "#000000", 0.15), radius=px(8),
                    surface=BG, font=_font(FS["head"])).pack(side="right")
+
+    def _safe_after(self, delay, cb):
+        """后台线程回调 UI：窗口已关/主循环退出时静默丢弃。"""
+        try:
+            self.after(delay, cb)
+        except Exception:
+            pass
+
+    def _set_badge(self, on=True):
+        try:
+            self._update_btn.set_badge(on)
+        except Exception:
+            pass
+
+    def _silent_badge_check(self):
+        """打开设置页时后台静默探测一次：有新版点亮红点，失败静默（5 分钟内不重复请求）。"""
+        pet = self.pet
+        import time as _time
+        now = _time.time()
+        if getattr(pet, "_badge_ts", 0) and now - pet._badge_ts < 300:
+            self._safe_after(0, lambda: self._set_badge(bool(getattr(pet, "_badge_has", False))))
+            return
+
+        def work():
+            has = False
+            try:
+                info = json.loads(_gh_file("version.json").decode("utf-8-sig"))
+                has = int(info.get("build", 0)) > APP_BUILD
+            except Exception:
+                pass
+            try:
+                pet._badge_ts = _time.time()
+                pet._badge_has = has
+            except Exception:
+                pass
+            self._safe_after(0, lambda h=has: self._set_badge(h))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _check_update(self):
         """后台检查 GitHub 上的最新版本；有新版则下载替换，重启生效。"""
@@ -2637,20 +2692,22 @@ class SettingsWin(tk.Toplevel, RoundWin):
                 info = json.loads(_gh_file("version.json").decode("utf-8-sig"))
                 remote = int(info.get("build", 0))
                 if remote <= APP_BUILD:
+                    self._safe_after(0, lambda: self._set_badge(False))
                     released = (str(info.get("date") or info.get("updated") or "")
                                 .strip()[:32])
                     msg = "已是最新版本 %s" % APP_VERSION
                     if released:
                         msg += "（%s更新）" % released
-                    self.after(0, lambda m=msg: self.pet._toast(m))
+                    self._safe_after(0, lambda m=msg: self.pet._toast(m))
                     return
+                self._safe_after(0, lambda: self._set_badge(True))
                 raw = _gh_file(UPDATE_SCRIPT_NAME)
                 text = raw.decode("utf-8-sig").replace("\r\n", "\n")
                 if "APP_BUILD" not in text or len(text) < 100000:
                     raise ValueError("下载内容不像完整脚本，已放弃")
-                self.after(0, lambda t=text, i=info: self._apply_update(t, i))
+                self._safe_after(0, lambda t=text, i=info: self._apply_update(t, i))
             except Exception as e:
-                self.after(0, lambda e=e: self.pet._toast("检查更新失败：%s" % e))
+                self._safe_after(0, lambda e=e: self.pet._toast("检查更新失败：%s" % e))
             finally:
                 self._updating = False
 
