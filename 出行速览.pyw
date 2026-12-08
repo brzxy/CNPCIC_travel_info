@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 20261215           # 构建号：检查更新用它比大小（每次发新版必须调大）
+APP_BUILD = 20261216           # 构建号：检查更新用它比大小（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -1580,6 +1580,13 @@ def bind_repaint_on_resize(cv, painter):
         if state["size"] == key:
             return
         state["size"] = key
+        # 拖拽缩放期间只改窗口几何，画布重绘留到松手后一次做完。
+        # Qt/WPF 的做法一致：拖动中挂起布局，避免每帧 delete('all')+逐行重画。
+        try:
+            if getattr(cv.winfo_toplevel(), "_resizing", False):
+                return
+        except Exception:
+            pass
         painter()
     cv.bind("<Configure>", on_cfg)
     return on_cfg
@@ -1647,6 +1654,30 @@ def _http_get(url, timeout=12):
         return resp.read()
 
 
+def _badge_probe(pet):
+    """后台静默探测 GitHub 版本：结果写回 pet，并同步主界面与设置页两处红点。"""
+    import time as _time
+
+    def work():
+        has = False
+        try:
+            info = json.loads(_gh_file("version.json").decode("utf-8-sig"))
+            has = int(info.get("build", 0)) > APP_BUILD
+        except Exception:
+            pass
+        try:
+            pet._badge_ts = _time.time()
+            pet._badge_has = has
+        except Exception:
+            pass
+        try:
+            pet._safe_after(0, lambda h=has: pet._set_badge(h))
+        except Exception:
+            pass
+
+    threading.Thread(target=work, daemon=True).start()
+
+
 def _mix(c1, c2, t):
     a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
     b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
@@ -1700,7 +1731,6 @@ def fade_in(win, level=1.0, steps=8, interval=16):
 
 def _pop_step(win, x, y, dy, t, level):
     try:
-        set_win_alpha(win, t, level)
         # 用「尺寸+位置」完整 geometry：只给位置时 Tk 会忽略，导致开场动画不动/被拖回原位
         # 尺寸必须用 RoundWin 维护的「意图尺寸」win.W/win.H，而不是 winfo_width/height：
         # 后者是当前实际渲染值、有延迟——show_day_list 等在动画期间把窗口改高时，
@@ -1713,6 +1743,9 @@ def _pop_step(win, x, y, dy, t, level):
         win.geometry("%dx%d+%d+%d" % (getattr(win, "W", win.winfo_width()),
                                       getattr(win, "H", win.winfo_height()),
                                       cx, int(cy + dy * (1 - t))))
+        # 必须在 geometry 之后再设分层属性：Tk 每次改几何都会重置分层窗口的颜色键，
+        # 圆角透明一丢，那圈 MASK 遮罩色就在别的电脑上露成一圈黑边（本机驱动容忍才没显现）。
+        set_win_alpha(win, t, level)
     except Exception:
         pass
 
@@ -2649,6 +2682,9 @@ class Popup(tk.Toplevel, RoundWin):
         tk.Toplevel.__init__(self, master)
         self.pet = master
         self.on_close = on_close
+        sz = (master.cfg.get("popup_sizes") or {}).get(self.__class__.__name__)
+        if sz and len(sz) == 2:
+            w, h = int(sz[0]), int(sz[1])
         self._init_win(w, h, title, pos=self._popup_pos(master, w, h), close_cmd=self.close)
         self.bind("<Escape>", lambda e: self.close())
         pop_in(self, level=alpha_level(self.pet))
@@ -2689,6 +2725,9 @@ class Popup(tk.Toplevel, RoundWin):
             need_w = self.body.winfo_reqwidth() + 2 * self.M + px(16)
             want_w = need_w if shrink else max(self.W, need_w)
             w = int(clamp(want_w, px(200), sw - px(16)))
+        # 用户手动拖大过的尺寸作为下限保留：内容再多也放得下，又不会被自动收回
+        h = int(clamp(max(h, int(getattr(self, "_user_h", 0) or 0)), lo, max_h))
+        w = int(clamp(max(w, int(getattr(self, "_user_w", 0) or 0)), px(200), sw - px(16)))
         x = clamp(self.winfo_x(), 4, max(4, sw - w - 4))
         y = clamp(self.winfo_y(), 0, max(0, sh - h - 8))
         self.geometry("%dx%d+%d+%d" % (w, h, x, y))
@@ -2712,8 +2751,11 @@ class SettingsWin(tk.Toplevel, RoundWin):
     def __init__(self, pet):
         tk.Toplevel.__init__(self, pet)
         self.pet = pet
-        self._is_popup = True          # 纳入主窗口拖拽体系，使其可被拖动
+        self._is_popup = True          # 纳入主窗口拖拽体系，使其可被拖动/缩放
         w, h = px(330), px(478)
+        sz = (pet.cfg.get("popup_sizes") or {}).get(self.__class__.__name__)
+        if sz and len(sz) == 2:
+            w, h = int(sz[0]), int(sz[1])
         x = clamp(pet.winfo_x() + px(24), 0, max(0, pet.winfo_screenwidth() - w - 4))
         y = clamp(pet.winfo_y() + px(10), 0, max(0, pet.winfo_screenheight() - h - 4))
         self._init_win(w, h, "设置", pos=(x, y), close_cmd=self.destroy)
@@ -2768,6 +2810,7 @@ class SettingsWin(tk.Toplevel, RoundWin):
             pet.cfg["auto_refresh_hours"] = hinv.get(sel, 12)
             pet.save_cfg()
             pet._schedule_auto_refresh()
+            pet._schedule_badge_refresh()   # 版本探测间隔与之一致，改完立即生效
         om = tk.OptionMenu(r, hvar, *list(hmap.values()), command=on_hours)
         om.config(bg=BG, fg=TEXT, font=_font(FS["small"]), relief="flat",
                   highlightthickness=0, bd=0, activebackground=CARD)
@@ -2873,36 +2916,28 @@ class SettingsWin(tk.Toplevel, RoundWin):
         except Exception:
             pass
 
-    def _set_badge(self, on=True):
+    def _set_update_badge(self, on=True):
+        """只更新设置页「检查更新」按钮上的红点。"""
         try:
             self._update_btn.set_badge(on)
         except Exception:
             pass
 
+    def _set_badge(self, on=True):
+        """两处红点同步：设置页按钮 + 主界面标题栏「设置」按钮。"""
+        self._set_update_badge(on)
+        self.pet._set_badge(on)
+
     def _silent_badge_check(self):
-        """打开设置页时后台静默探测一次：有新版点亮红点，失败静默（5 分钟内不重复请求）。"""
+        """打开设置页时静默探测：间隔内复用缓存，否则请求一次；失败静默。
+        间隔与自动刷新一致；自动刷新关闭时按 5 分钟缓存兜底，避免频繁请求。"""
         pet = self.pet
         import time as _time
-        now = _time.time()
-        if getattr(pet, "_badge_ts", 0) and now - pet._badge_ts < 300:
+        gap = pet._badge_interval_ms() / 1000.0 or 300
+        if getattr(pet, "_badge_ts", 0) and _time.time() - pet._badge_ts < gap:
             self._safe_after(0, lambda: self._set_badge(bool(getattr(pet, "_badge_has", False))))
             return
-
-        def work():
-            has = False
-            try:
-                info = json.loads(_gh_file("version.json").decode("utf-8-sig"))
-                has = int(info.get("build", 0)) > APP_BUILD
-            except Exception:
-                pass
-            try:
-                pet._badge_ts = _time.time()
-                pet._badge_has = has
-            except Exception:
-                pass
-            self._safe_after(0, lambda h=has: self._set_badge(h))
-
-        threading.Thread(target=work, daemon=True).start()
+        _badge_probe(pet)
 
     def _check_update(self):
         """后台检查 GitHub 上的最新版本；有新版则下载替换，重启生效。"""
@@ -2960,18 +2995,29 @@ class SettingsWin(tk.Toplevel, RoundWin):
             pass
 
 
+# 边缘/角落拖拽缩放：热区宽度与各方向光标
+RESIZE_EDGE = 7
+CURSORS = {"nw": "size_nw_se", "se": "size_nw_se",
+           "ne": "size_ne_sw", "sw": "size_ne_sw",
+           "w": "size_ew", "e": "size_ew",
+           "n": "size_ns", "s": "size_ns"}
+
+
 class Pet(tk.Tk, RoundWin):
     def __init__(self):
         tk.Tk.__init__(self)
         bootstrap_data()          # 只拷 pyw 覆盖旧版时也能补齐/迁移数据文件
-        # 窗口宽度随屏幕尺寸自适应（小屏就窄一点，大屏保持舒适宽度）
+        self.cfg = self.load_cfg()   # 先读配置：窗口尺寸按上次手动调好的记忆恢复
+        # 窗口宽度随屏幕尺寸自适应（小屏就窄一点，大屏保持舒适宽度）；
+        # 用户手动拖过边缘后存下的 win_w 优先，夹在合理区间防止拉到看不了内容。
         sw = self.winfo_screenwidth()
-        self.W = px(384) if sw >= 1400 else (px(352) if sw >= 1100 else px(320))
+        def_w = px(384) if sw >= 1400 else (px(352) if sw >= 1100 else px(320))
+        self.W = int(clamp(self.cfg.get("win_w") or def_w, px(280), px(760)))
         self.cw = self.W - 2 * SHADOW - 2 * px(14)   # 内容区宽度（扣掉投影边距与内边距）
         self.data = TravelData()
         self.book = NameBook(NAMES_JSON)
-        self.cfg = self.load_cfg()
         apply_theme(self.cfg)          # 先把主题色/字号倍率设成配置里的值
+        self.note_view = "today"       # 便签模块默认只显示今日待办；每次启动都从今日开始
         self.hidden = set(self.cfg.get("hidden") or [])
         self.abnormal_days = int(self.cfg.get("abnormal_leave_days", ABNORMAL_LEAVE_DAYS_DEFAULT))
         self.today = dt.date.today()
@@ -2979,6 +3025,7 @@ class Pet(tk.Tk, RoundWin):
         self.detail_win = None
         self.mini = None
         self._drag = None
+        self._resize = None          # 边缘/角落拖拽缩放状态
         self._wndproc = None
         self.drop_ok = False
         self.batch_win = None
@@ -2990,7 +3037,11 @@ class Pet(tk.Tk, RoundWin):
         x, y = self.cfg.get("x"), self.cfg.get("y")
         if x is None or y is None:
             x, y = sw - self.W - px(30), max(60, self.winfo_screenheight() // 2 - px(220))
-        self._init_win(self.W, px(430), "",
+        init_h = int(clamp(self.cfg.get("win_h") or px(430), px(320),
+                           max(px(320), self.winfo_screenheight() * 0.8)))
+        if self.cfg.get("win_h"):
+            self._user_h = init_h      # 记忆高度优先，_fit 不再缩回内容高度
+        self._init_win(self.W, init_h, "",
                        pos=(clamp(x, 0, max(0, sw - self.W)),
                             clamp(y, 0, max(0, self.winfo_screenheight() - px(120)))),
                        close_cmd=self.destroy)
@@ -3001,6 +3052,7 @@ class Pet(tk.Tk, RoundWin):
         self.refresh(force=True)
         self._fit()
         self.after(800, self.fetch_outlook_async)
+        self.after(1500, self._first_badge_check)  # 有新版时点亮设置按钮红点
         self.after(3000, self._alarm_tick)   # 便签按日期/时间提醒
         self.after(1000, self._countdown_tick)  # 倒计时每秒递减、到点提醒
         self._schedule_auto_refresh()               # 每 N 小时自动从 Outlook 取表
@@ -3279,6 +3331,67 @@ class Pet(tk.Tk, RoundWin):
         except Exception:
             pass
 
+    def _safe_after(self, delay, cb):
+        """后台线程回调 UI：窗口已关/主循环退出时静默丢弃。"""
+        try:
+            self.after(delay, cb)
+        except Exception:
+            pass
+
+    def _set_badge(self, on=True):
+        """有新版时点亮标题栏「设置」按钮，并同步当前打开的设置页。"""
+        try:
+            self.btn_settings.set_badge(on)
+        except Exception:
+            pass
+        sw = getattr(self, "_settings_win", None)
+        if sw is not None:
+            try:
+                sw._set_update_badge(on)
+            except Exception:
+                pass
+
+    def _badge_interval_ms(self):
+        """版本探测间隔与设置里的「自动刷新间隔」一致；0 = 关闭。"""
+        try:
+            hrs = float(self.cfg.get("auto_refresh_hours", 12))
+        except Exception:
+            hrs = 12
+        return int(hrs * 3600 * 1000) if hrs > 0 else 0
+
+    def _schedule_badge_refresh(self):
+        """按当前自动刷新间隔排下一次探测；改间隔后重新排，旧的先取消。"""
+        try:
+            if getattr(self, "_badge_job", None):
+                self.after_cancel(self._badge_job)
+        except Exception:
+            pass
+        self._badge_job = None
+        ms = self._badge_interval_ms()
+        if ms > 0:
+            self._badge_job = self.after(ms, self._badge_refresh)
+
+    def _first_badge_check(self):
+        """启动后探测一次，然后按自动刷新间隔复查。"""
+        if self._badge_interval_ms() > 0:
+            _badge_probe(self)
+        self._schedule_badge_refresh()
+
+    def _badge_refresh(self):
+        """定时复查：间隔内已有结果就复用，不重复请求；0 = 关闭后不再排期。"""
+        import time as _time
+        ms = self._badge_interval_ms()
+        if ms > 0:
+            try:
+                if (getattr(self, "_badge_ts", 0)
+                        and _time.time() - self._badge_ts < ms / 1000.0):
+                    self._set_badge(bool(getattr(self, "_badge_has", False)))
+                else:
+                    _badge_probe(self)
+            except Exception:
+                pass
+        self._schedule_badge_refresh()     # 续接写在 try 外，异常不掉线
+
     def open_settings(self):
         """标题栏右键打开的设置窗口（设置项都集中在这里）。"""
         if getattr(self, "_settings_win", None) and self._settings_win.winfo_exists():
@@ -3320,7 +3433,12 @@ class Pet(tk.Tk, RoundWin):
         高度撑大后底部超出屏幕造成的。位置用记录的意图坐标，避免未映射时 winfo_x()=0。"""
         self.update_idletasks()
         need = self.body.winfo_reqheight() + px(HEAD_H) + 2 * SHADOW + BOTTOM_PAD
-        h = int(clamp(need, px(320), self.winfo_screenheight() * 0.8))
+        # 用户拖过下边缘后，记住的高度优先；但不小于内容所需，避免内容被挤没
+        user_h = getattr(self, "_user_h", None)
+        # 用户拖过的高度优先：改宽度后不把窗口又撑回内容高度，
+        # 内容靠各模块自己的滚动区容纳（否则「拉窄后又变高」看起来像没适配）。
+        base = user_h if user_h else need
+        h = int(clamp(base, px(320), self.winfo_screenheight() * 0.8))
         x = getattr(self, "_x", None)
         y = getattr(self, "_y", None)
         if x is None:
@@ -3333,13 +3451,25 @@ class Pet(tk.Tk, RoundWin):
         y = clamp(y, 0, max(0, sh - px(120)))
         self._x, self._y = x, y
         self.geometry("%dx%d+%d+%d" % (self.W, h, x, y))
+        set_win_alpha(self, 1.0, alpha_level(self))   # 改几何后补回颜色键，防圆角发黑
         prev = getattr(self, "H", None)
         self.H = h
         top = px(HEAD_H) - 1
         self.body.place(x=self.M, y=top + self.M, width=self.W - 2 * self.M,
                         height=h - top - 2 * self.M - BOTTOM_PAD)
+        self._layout_search()            # 宽度变化后查询按钮重新贴右
         if prev != h:                    # 高度没变就不重画，滚动/输入时更顺
             self._paint()
+
+    def _layout_search(self):
+        """按当前内容宽度重排搜索框与查询按钮：窗口拉宽后按钮始终贴卡片右侧。"""
+        entry = getattr(self, "entry", None)
+        btn = getattr(self, "btn_query", None)
+        if not entry or not btn:
+            return
+        cw = self.cw
+        entry.place(x=px(12), y=px(8), width=max(px(40), cw - px(100)), height=px(22))
+        btn.place(x=cw - px(76), y=px(6))
 
     # ------------------------------------------------ 构建
     def _init_extra(self):
@@ -3390,7 +3520,6 @@ class Pet(tk.Tk, RoundWin):
         entry = tk.Entry(card, textvariable=self.search_var, bd=0, highlightthickness=0,
                          bg=CARD, fg=TEXT, insertbackground=ACCENT,
                          font=_font(FS["head"]), relief="flat")
-        entry.place(x=px(12), y=px(8), width=cw - px(100), height=px(22))
         entry.insert(0, self.PLACEHOLDER)
         entry.config(fg="#868E99")
         entry.bind("<FocusIn>", self._ph_clear)
@@ -3402,7 +3531,8 @@ class Pet(tk.Tk, RoundWin):
                                     width=px(56), height=px(26), bg=ACCENT_C,
                                     hover=_mix(ACCENT_C, "#000000", 0.12), radius=px(13),
                                     surface=CARD, font=_font(FS["small"]))
-        self.btn_query.place(x=cw - px(76), y=px(6))
+        self.search_card = card
+        self._layout_search()
 
         self.search_hint = tk.Label(b, text="", bg=BG, fg=SUB, font=_font(FS["small"]), anchor="w")
         self._hint_pack = {"fill": "x", "padx": pad + px(2), "pady": (px(5), 0), "before": None}
@@ -3485,6 +3615,7 @@ class Pet(tk.Tk, RoundWin):
         self.bind_all("<Button-1>", self._press, add="+")
         self.bind_all("<B1-Motion>", self._motion, add="+")
         self.bind_all("<ButtonRelease-1>", self._release, add="+")
+        self.bind_all("<Motion>", self._hover_cursor, add="+")
 
     def _draggable(self, widget):
         # 交互控件（输入框、滑块、下拉、复选等）一律不参与拖窗口，否则滑动字号滑块
@@ -3501,15 +3632,83 @@ class Pet(tk.Tk, RoundWin):
             return False
         if tl is self:
             return True
-        # 子窗口（Popup 系列）也要能拖；MiniBar 自带拖拽，排除以免抢事件
+        # 子窗口（Popup 系列、提醒气泡）也要能拖；MiniBar 自带拖拽，排除以免抢事件
         return bool(getattr(tl, "_is_popup", False))
+
+    @staticmethod
+    def _win_geom(tl):
+        """读窗口几何：优先用拖拽中维护的意图值，避免每次鼠标移动都跨进程 winfo_*。"""
+        x, y = getattr(tl, "_x", None), getattr(tl, "_y", None)
+        w, h = getattr(tl, "W", None), getattr(tl, "H", None)
+        if x is None:
+            x = tl.winfo_x()
+        if y is None:
+            y = tl.winfo_y()
+        if not w:
+            w = tl.winfo_width()
+        if not h:
+            h = tl.winfo_height()
+        return x, y, w, h
+
+    def _resize_zone(self, event, tl):
+        """鼠标是否落在窗口边缘/角落：返回 nw/ne/sw/se/w/e/n/s，否则 None。"""
+        try:
+            tx, ty, w, h = self._win_geom(tl)
+            ex, ey = event.x_root - tx, event.y_root - ty
+            e = px(RESIZE_EDGE)
+            left, right = 0 <= ex <= e, max(0, w - e) <= ex <= w
+            top, bottom = 0 <= ey <= e, max(0, h - e) <= ey <= h
+            if top and left:
+                return "nw"
+            if top and right:
+                return "ne"
+            if bottom and left:
+                return "sw"
+            if bottom and right:
+                return "se"
+            if left:
+                return "w"
+            if right:
+                return "e"
+            if top:
+                return "n"
+            if bottom:
+                return "s"
+        except Exception:
+            pass
+        return None
+
+    def _hover_cursor(self, event):
+        """边缘显示双向箭头光标，中间还原；只改 Toplevel，不碰具体控件。"""
+        try:
+            tl = event.widget.winfo_toplevel()
+            zone = self._resize_zone(event, tl) if self._draggable(event.widget) else None
+            cur = CURSORS.get(zone, "")
+            if getattr(tl, "_last_cursor", None) != cur:
+                tl.configure(cursor=cur)
+                tl._last_cursor = cur
+        except Exception:
+            pass
 
     def _press(self, event):
         if self._draggable(event.widget):
             tl = event.widget.winfo_toplevel()
+            zone = self._resize_zone(event, tl)
+            if zone:
+                gx, gy, gw, gh = self._win_geom(tl)
+                self._resize = (zone, event.x_root, event.y_root,
+                                gx, gy, gw, gh, tl)
+                # _resize 里的 w/h 每帧会更新成当前尺寸，另存起始值供松手判断是否真改过
+                tl._resize_orig = (gw, gh)
+                tl._resizing = True      # 拖拽期间挂起画布重绘，松手再一次性重排
+                self._drag = None
+                return
             self._drag = (event.x_root, event.y_root, tl.winfo_x(), tl.winfo_y(), 0, tl)
 
     def _motion(self, event):
+        if self._resize:
+            self._do_resize(event)
+            return
         if not self._drag or self._drag[0] is None:
             return
         x0, y0, wx, wy, moved, tl = self._drag
@@ -3521,11 +3720,89 @@ class Pet(tk.Tk, RoundWin):
         # 必须用「尺寸+位置」完整 geometry：Tk 对只给位置的 geometry 会忽略，
         # 否则拖动时开场动画（pop_in 也只用位置）会把它反复拉回原位
         tl.geometry("%dx%d+%d+%d" % (tl.winfo_width(), tl.winfo_height(), nx, ny))
+        set_win_alpha(tl, 1.0, alpha_level(self))   # 改几何后补回颜色键
         tl._x, tl._y = nx, ny          # 实时记录意图坐标，供 _fit/动画/保存使用
         self._drag = (x0, y0, wx, wy,
                       moved + abs(event.x_root - x0) + abs(event.y_root - y0), tl)
 
+    def _do_resize(self, event):
+        """按边缘/角落拖动改尺寸：拖动中只调几何与内容区，松手再重排模块，避免卡顿。"""
+        zone, x0, y0, wx, wy, w0, h0, tl = self._resize
+        dx, dy = event.x_root - x0, event.y_root - y0
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        minw = px(260) if tl is self else px(180)
+        minh = px(300) if tl is self else px(150)
+        nx, ny, w, h = wx, wy, w0, h0
+        if "e" in zone:
+            w = int(clamp(w0 + dx, minw, max(minw, sw - wx - 4)))
+        if "w" in zone:
+            nw = int(clamp(w0 - dx, minw, max(minw, wx + w0 - 4)))
+            nx, w = wx + (w0 - nw), nw
+        if "s" in zone:
+            h = int(clamp(h0 + dy, minh, max(minh, sh - wy - 4)))
+        if "n" in zone:
+            nh = int(clamp(h0 - dy, minh, max(minh, wy + h0 - 4)))
+            ny, h = wy + (h0 - nh), nh
+        tl.geometry("%dx%d+%d+%d" % (w, h, nx, ny))
+        tl._x, tl._y = nx, ny
+        tl.W, tl.H = w, h
+        if hasattr(tl, "body") and hasattr(tl, "M"):
+            top = px(HEAD_H) - 1
+            try:
+                tl.body.place(x=tl.M, y=top + tl.M, width=w - 2 * tl.M,
+                              height=h - top - 2 * tl.M - BOTTOM_PAD)
+            except Exception:
+                pass
+        # 画布重绘已由 _resizing 挂起（Configure 回调跳过），松手后一次性补画；
+        # 这里只补颜色键——Tk 改几何会冲掉分层窗口的透明色，不补四角会发黑。
+        set_win_alpha(tl, 1.0, alpha_level(self))
+        self._resize = (zone, event.x_root, event.y_root, nx, ny, w, h, tl)
+
+    def _remember_size(self, tl, w, h):
+        """保存用户调好的尺寸，并按新宽度重排内容。"""
+        if tl is self:
+            self.cfg["win_w"], self.cfg["win_h"] = int(w), int(h)
+            self._user_h = int(h)
+            self.cw = self.W - 2 * SHADOW - 2 * px(14)
+            self.save_cfg()
+            self._rebuild_modules()   # 内部已按新 cw 重排并 _render()
+            self._fit()
+            self._paint()             # 补画拖拽中挂起的圆角/标题栏（宽度变了也要重画）
+        else:
+            sizes = dict(self.cfg.get("popup_sizes") or {})
+            sizes[tl.__class__.__name__] = [int(w), int(h)]
+            self.cfg["popup_sizes"] = sizes
+            tl._user_w, tl._user_h = int(w), int(h)
+            self.save_cfg()
+            try:
+                if hasattr(tl, "_content"):
+                    tl._content()      # 提醒气泡：文字与按钮按新尺寸重新居中
+                else:
+                    tl._paint()
+            except Exception:
+                pass
+
     def _release(self, event):
+        if self._resize:
+            _zone, _x0, _y0, _wx, _wy, w0, h0, tl = self._resize
+            try:
+                tl._resizing = False       # 恢复画布重绘
+            except Exception:
+                pass
+            orig = getattr(tl, "_resize_orig", None)
+            cur = (int(getattr(tl, "W", w0)), int(getattr(tl, "H", h0)))
+            if orig is None or cur != tuple(orig):
+                self._remember_size(tl, cur[0], cur[1])
+            else:
+                try:
+                    if hasattr(tl, "_content"):
+                        tl._content()
+                    else:
+                        tl._paint()
+                except Exception:
+                    pass
+            self._resize = None
+            return
         if self._drag and self._drag[4] > 2:
             tl = self._drag[5]
             if tl is self:              # 只有主窗口的位置需要记住，子窗口每次重新定位
@@ -4244,19 +4521,59 @@ class Pet(tk.Tk, RoundWin):
     # ------------------------------------------------ 大/小模块：便签（Windows Sticky Notes 风格）
     NOTE_COLORS = ("#FFF3B0", "#FFE0E0", "#DFF3E4", "#E3EFFF", "#F3E3FF")
 
+    def _list_extra(self):
+        """窗口比默认高度高出的部分，平分给便签/倒计时滚动区，让变高后能多显示内容。
+
+        拖拽中 self.H 已随几何实时更新，松手重排时读到的是最终高度；首次构建
+        还没有 self.H 时按默认高度算，增量为 0，不改变原有行为。
+        """
+        cur = getattr(self, "H", None) or px(430)
+        extra = max(0, cur - px(430))
+        n = sum(1 for k in (getattr(self, "module_order", None) or [])
+                if k in ("memo", "alarm"))
+        return extra // max(1, n)
+
     def _notes_scroll(self, parent, big):
-        head = tk.Frame(parent, bg=BG)
+        # 新建 + 两个页签 + 张数统计压在同一行，省下一整行垂直空间。
+        # 用 place 精确分宽，避免 pack 在窄窗口下互相抢占导致页签被挤掉。
+        head = tk.Frame(parent, bg=BG, height=px(22))
         head.pack(fill="x")
+        head.pack_propagate(False)
         FlatButton(head, "＋ 新建便签", command=self._add_note, width=px(84),
                    height=px(20), bg=TINT_PAGER, hover=TINT_PAGER_HOVER,
                    fg=ACCENT_C, radius=px(7), surface=BG,
-                   font=_font(FS["small"])).pack(side="left")
+                   font=_font(FS["small"])).place(x=0, y=px(1))
         notes = self.cfg.get("notes") or []
-        tk.Label(head, text="%d 张" % len(notes), bg=BG, fg=SUB,
-                 font=_font(FS["small"]), anchor="e").pack(side="right")
+        if getattr(self, "note_view", "today") == "all":
+            shown = notes
+        else:
+            # 空白便签也要留在今日视图，否则刚点「新建便签」就没地方写字
+            shown = [n for n in notes
+                     if not str(n.get("text") or "").strip()
+                     or n.get("done")
+                     or self._note_due_today(n)]
+        cnt_w = px(34)
+        tk.Label(head, text="%d 张" % len(shown), bg=BG, fg=SUB,
+                 font=_font(FS["small"]), anchor="e").place(
+                     x=max(0, self.cw - cnt_w), y=px(1), width=cnt_w, height=px(20))
+        tab_w = max(px(44), (self.cw - px(84) - cnt_w - px(8)) // 2)
+        tab_opt = dict(width=tab_w, height=px(20), radius=px(7),
+                       surface=BG, font=_font(FS["small"]))
+
+        def tab(label, view, x):
+            on = getattr(self, "note_view", "today") == view
+            b = FlatButton(head, label, command=lambda: self._set_note_view(view),
+                           bg=ACCENT_C if on else TINT_PAGER,
+                           hover=ACCENT_C if on else TINT_PAGER_HOVER,
+                           fg="#FFFFFF" if on else ACCENT_C, **tab_opt)
+            b.place(x=x, y=px(1))
+            return b
+
+        self._note_tab_today = tab("今日待办", "today", px(88))
+        self._note_tab_all = tab("全部便签", "all", px(90) + tab_w)
         sc = ScrollBody(parent, self.cw, px(20), BG)
         sc.pack(fill="x")
-        for n in notes:
+        for n in shown:
             self._render_note(sc.inner, n, big)
         sc.bind_wheel()
         try:
@@ -4266,7 +4583,8 @@ class Pet(tk.Tk, RoundWin):
             pass
         sc.update_idletasks()
         content = sc.measure_content()
-        h = max(px(38), min(content, px(260) if big else px(120)))
+        cap = (px(260) if big else px(120)) + self._list_extra()
+        h = max(px(38), min(content, cap))
         sc.set_height(h)
         try:
             sc.cv.configure(scrollregion=(0, 0, sc._sw - px(8), content))
@@ -4294,9 +4612,9 @@ class Pet(tk.Tk, RoundWin):
         """图标字形随两个滑块一起缩放，始终装得进图标框。"""
         return _font(max(8, int(round(11 * ICON_SCALE))))  # _font() 已含字号倍率
 
-    def _note_layout(self, note, big):
+    def _note_layout(self, note, big, font=None):
         """统一算折行宽度/真实行高/卡片高度；间距随图标实际尺寸放大，绝不挤在一起。"""
-        f = self._note_font(big=big)
+        f = font or self._note_font(big=big)
         ico = fpx(self.NOTE_ICON)
         gap = max(px(6), int(round(ico * 0.30)))   # 图标越大，间距越宽
         chk = ico + gap
@@ -4360,14 +4678,18 @@ class Pet(tk.Tk, RoundWin):
             rec._no_drag = True
             rec.pack(side="right")
             Tooltip(rec, ("重复：" + rtxt) if rtxt else "设置重复周期，点此修改")
-            clock = tk.Label(bar, text="⏰", fg="#8A6D3B", bg=color, cursor="hand2",
+            clock = tk.Label(bar, text="⏰",
+                             fg=ACCENT_C if note.get("time") else "#8A6D3B",
+                             bg=color, cursor="hand2",
                              font=self._note_icon_font())
             clock.bind("<Button-1>", lambda e: self._edit_note_time(note))
             clock._no_drag = True
             clock.pack(side="right")
             Tooltip(clock, ("提醒时间 " + note["time"] + "，点此修改") if note.get("time")
                     else "设置提醒时间，点此修改")
-            cal = tk.Label(bar, text="📅", fg="#8A6D3B", bg=color, cursor="hand2",
+            cal = tk.Label(bar, text="📅",
+                           fg=ACCENT_C if note.get("date") else "#8A6D3B",
+                           bg=color, cursor="hand2",
                            font=self._note_icon_font())
             cal.bind("<Button-1>", lambda e: self._edit_note_date(note))
             cal._no_drag = True
@@ -4382,7 +4704,9 @@ class Pet(tk.Tk, RoundWin):
             for key in ("dele", "rec", "clock", "cal"):   # 从右往左排：✕ 🔁 ⏰ 📅
                 places[key] = right - ico_w
                 right -= ico_w + gap
-            cal = tk.Label(card, text="📅", fg="#8A6D3B", bg=color, cursor="hand2",
+            cal = tk.Label(card, text="📅",
+                           fg=ACCENT_C if note.get("date") else "#8A6D3B",
+                           bg=color, cursor="hand2",
                            font=self._note_icon_font())
             cal.place(x=places["cal"], y=ico_y, width=ico_w, height=ico_h)
             cal.bind("<Button-1>", lambda e: self._edit_note_date(note))
@@ -4396,7 +4720,9 @@ class Pet(tk.Tk, RoundWin):
             rec.bind("<Button-1>", lambda e: self._edit_note_repeat(note))
             rec._no_drag = True
             Tooltip(rec, ("重复：" + rtxt) if rtxt else "设置重复周期，点此修改")
-            clock = tk.Label(card, text="⏰", fg="#8A6D3B", bg=color, cursor="hand2",
+            clock = tk.Label(card, text="⏰",
+                             fg=ACCENT_C if note.get("time") else "#8A6D3B",
+                             bg=color, cursor="hand2",
                              font=self._note_icon_font())
             clock.place(x=places["clock"], y=ico_y, width=ico_w, height=ico_h)
             clock.bind("<Button-1>", lambda e: self._edit_note_time(note))
@@ -4410,37 +4736,104 @@ class Pet(tk.Tk, RoundWin):
             dele._no_drag = True
         done = bool(note.get("done"))
         # 空便签不给勾选框：写着内容的才需要标记完成。
-        # 文字和勾选框都按整张卡片垂直居中；小模块正文宽度已先扣掉图标区。
         has_text = bool((note.get("text") or "").strip())
+        state = {"h": h, "ty": text_y, "th": text_h, "tw": txt_w,
+                 "has": has_text, "chk": None, "font": fmsg}
+
+        def make_chk(cw, cy):
+            c = tk.Label(card, text="☑" if done else "☐", bg=color,
+                         fg=ACCENT_C if done else "#8A6D3B", cursor="hand2",
+                         font=_font(self.NOTE_FS["big" if big else "small"]))
+            c.place(x=px(8), y=cy, width=cw, height=cw)
+            c.bind("<Button-1>", lambda e: self._note_toggle_done(note))
+            c._no_drag = True
+            Tooltip(c, "已完成，点此恢复" if done else "标记完成")
+            return c
+
         if has_text:
-            chk_w = ico
-            txt_x = px(8) + ico + gap
-            chk_y = text_y + max(0, (text_h - chk_w) // 2)
-            chk = tk.Label(card, text="☑" if done else "☐", bg=color,
-                           fg=ACCENT_C if done else "#8A6D3B", cursor="hand2",
-                           font=_font(self.NOTE_FS["big" if big else "small"]))
-            chk.place(x=px(8), y=chk_y, width=chk_w, height=chk_w)
-            chk.bind("<Button-1>", lambda e: self._note_toggle_done(note))
-            chk._no_drag = True
-            Tooltip(chk, "已完成，点此恢复" if done else "标记完成")
-        else:
-            txt_x = px(8)
+            state["chk"] = make_chk(ico, text_y + max(0, (text_h - ico) // 2))
+        txt_x = px(8) + ico + gap if has_text else px(8)
         txt = tk.Text(card, bd=0, highlightthickness=0, bg=color,
                       fg=SUB if done else "#4A3B12",
                       font=self._note_font(done, big), wrap="char", relief="flat")
         txt.place(x=txt_x, y=text_y, width=txt_w, height=text_h)
         txt.insert("1.0", note.get("text") or "")
 
-        def save(_e=None):
-            old = note.get("text") or ""
-            note["text"] = txt.get("1.0", "end").rstrip("\n")
-            self.save_cfg()
-            if old != note["text"]:      # 内容变了才重排高度，避免输入时闪
-                self.after(260, self._relayout_note)
+        def sync_layout():
+            """只在当前卡片内挪控件，不重建模块：输入时不闪、不丢焦点。"""
+            _f, tw, _lines, _lh, _top, th, nh, iw, gp, ty = self._note_layout(
+                note, big, state["font"])   # 复用同一个 Font，按键时不新建字体对象
+            has = bool((note.get("text") or "").strip())
+            if (nh != state["h"] or ty != state["ty"] or th != state["th"]
+                    or tw != state["tw"] or has != state["has"]):
+                card.config(height=nh)
+                txt.place(x=(px(8) + iw + gp if has else px(8)),
+                          y=ty, width=tw, height=th)
+                cy = ty + max(0, (th - iw) // 2)
+                if has and state["chk"] is None:
+                    state["chk"] = make_chk(iw, cy)
+                elif not has and state["chk"] is not None:
+                    state["chk"].destroy()
+                    state["chk"] = None
+                if state["chk"] is not None:
+                    state["chk"].place(x=px(8), y=cy, width=iw, height=iw)
+                state.update(h=nh, ty=ty, th=th, tw=tw, has=has)
+                self._fit()
 
-        txt.bind("<FocusOut>", save)
-        txt.bind("<KeyRelease>", save)
+        def save(_e=None, final=False):
+            note["text"] = txt.get("1.0", "end").rstrip("\n")
+            archived = False
+            if final:
+                # 先设好日期再写字的情况：离开输入框时才归档，避免输入中途重建
+                archived = self._note_archived_today(note)
+                self._cancel_note_save()
+                self.save_cfg()
+            else:
+                self._schedule_note_save()   # 落盘也防抖，避免每敲一个字写一次文件
+            sync_layout()
+            if final:
+                if archived:
+                    self._rebuild_modules()
+                    self._render()
+                    self._fit()
+                self._refresh_note_capsule()
+                if archived:
+                    self._note_hint("已放入全部便签")
+
+        txt.bind("<FocusOut>", lambda e: save(final=True))
+        txt.bind("<KeyRelease>", lambda e: save(final=False))
         txt._no_drag = True
+
+    def _cancel_note_save(self):
+        job = getattr(self, "_note_save_job", None)
+        if job:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._note_save_job = None
+
+    def _schedule_note_save(self):
+        """输入过程中先只改内存，停手后再落盘；不再每次按键重建界面。"""
+        self._cancel_note_save()
+        try:
+            self._note_save_job = self.after(450, self._flush_note_save)
+        except Exception:
+            self._note_save_job = None
+            self.save_cfg()
+
+    def _flush_note_save(self):
+        self._note_save_job = None
+        self.save_cfg()
+
+    def _refresh_note_capsule(self):
+        """便签内容改完后刷新胶囊待办数（只有便签是大模块时胶囊才显示它）。"""
+        try:
+            mini = getattr(self, "mini", None)
+            if mini and mini.winfo_exists() and mini._style() == "memo":
+                mini._paint()
+        except Exception:
+            pass
 
     def _relayout_note(self):
         """便签内容变化后重建模块并重新贴合窗口高度（出行速览也会一并重渲染）。"""
@@ -4450,6 +4843,41 @@ class Pet(tk.Tk, RoundWin):
             self._fit()
         except Exception:
             pass
+
+    def _set_note_view(self, view):
+        """切换「今日待办 / 全部便签」：只重建便签模块，不改配置（每次启动仍默认今日）。"""
+        if getattr(self, "note_view", "today") == view:
+            return
+        self.note_view = view
+        self._rebuild_modules()
+        self._fit()
+
+    def _note_archived_today(self, note):
+        """设置日期/周期后如果不再属于今天，自动归档到「全部便签」。"""
+        if getattr(self, "note_view", "today") != "today":
+            return False
+        if not str(note.get("text") or "").strip():
+            return False
+        if note.get("done"):
+            return False
+        if self._note_due_today(note):
+            return False
+        self.note_view = "all"
+        return True
+
+    def _note_hint(self, text):
+        """用悬浮气泡提示已归档；气泡出现在「全部便签」页签附近，几秒后自动收起。"""
+        try:
+            target = getattr(self, "_note_tab_all", None)
+            if target is None or not target.winfo_exists():
+                target = self
+            tip = Tooltip(target, text)
+            tip._mx = target.winfo_rootx() + target.winfo_width() // 2
+            tip._my = target.winfo_rooty() + target.winfo_height() // 2
+            tip._show()
+            self.after(2600, tip._hide)
+        except Exception:
+            self._toast(text)
 
     def _add_note(self):
         notes = self.cfg.setdefault("notes", [])
@@ -4572,7 +5000,8 @@ class Pet(tk.Tk, RoundWin):
             pass
         sc.update_idletasks()
         content = sc.measure_content()
-        h = max(px(36), min(content, px(250) if big else px(104)))
+        cap = (px(250) if big else px(104)) + self._list_extra()
+        h = max(px(36), min(content, cap))
         sc.set_height(h)
         try:
             sc.cv.configure(scrollregion=(0, 0, sc._sw - px(8), content))
@@ -4845,11 +5274,14 @@ class Pet(tk.Tk, RoundWin):
                     v = ""
             note["date"] = v
             note["fired"] = ""
+            archived = self._note_archived_today(note)
             self.save_cfg()
             self._rebuild_modules()
             self._render()
             self._fit()
             self._toast("提醒日期已取消" if clear else "提醒日期已设：%s" % (v or "—"))
+            if archived:
+                self._note_hint("已放入全部便签")
             try:
                 w.destroy()
             except Exception:
@@ -5067,12 +5499,15 @@ class Pet(tk.Tk, RoundWin):
                         rule["days"] = sorted(day_sel)
                     note["repeat"] = rule
             note["fired"] = ""
+            archived = self._note_archived_today(note)
             self.save_cfg()
             self._rebuild_modules()
             self._render()
             self._fit()
             txt = self._repeat_text(note)
             self._toast("重复已取消" if clear else ("重复：" + (txt or "无")))
+            if archived:
+                self._note_hint("已放入全部便签")
             try:
                 w.destroy()
             except Exception:
@@ -6377,6 +6812,7 @@ class MiniBar(tk.Toplevel):
         bx, by = self._base
         try:
             self.geometry("%dx%d+%d+%d" % (self.W, self.H, bx + off, by))
+            set_win_alpha(self, 1.0, alpha_level(self.pet))  # 抖动改几何后补回颜色键
         except Exception:
             pass
         # 气泡停在原位：抖动时文字不会被来回拖着走；箭头仍贴着胶囊，
@@ -6388,6 +6824,7 @@ class MiniBar(tk.Toplevel):
         bx, by = getattr(self, "_base", (self.winfo_x(), self.winfo_y()))
         try:
             self.geometry("%dx%d+%d+%d" % (self.W, self.H, bx, by))
+            set_win_alpha(self, 1.0, alpha_level(self.pet))  # 改几何后补回颜色键
         except Exception:
             pass
         self._x, self._y = bx, by
@@ -6395,6 +6832,7 @@ class MiniBar(tk.Toplevel):
         if bub and bub.winfo_exists():
             try:
                 bub.geometry("%dx%d+%d+%d" % (bub.W, bub.H, bub._x, bub._y))
+                set_win_alpha(bub, 1.0, alpha_level(self.pet))  # 改几何会冲掉颜色键，立刻补回
             except Exception:
                 pass
         self._bubble = None
@@ -6476,11 +6914,13 @@ class MiniBar(tk.Toplevel):
 class ReminderBubble(tk.Toplevel):
     """从胶囊弹出的提醒气泡：写着提醒词，带「已阅」按钮。"""
 
+    _is_popup = True      # 纳入主窗口拖拽/缩放体系
     W, H = px(236), px(112)
 
     def __init__(self, mini, msg, kind="alarm"):
         tk.Toplevel.__init__(self, mini)
         self.mini = mini
+        self.kind = kind
         self.overrideredirect(True)
         self.attributes("-topmost", True)
         trans = False
@@ -6504,6 +6944,9 @@ class ReminderBubble(tk.Toplevel):
         self._lines = lines
         self.W = px(236)
         self.H = px(76) + len(lines) * px(18)
+        sz = (mini.pet.cfg.get("popup_sizes") or {}).get(self.__class__.__name__)
+        if sz and len(sz) == 2:
+            self.W, self.H = int(sz[0]), int(sz[1])
         # 位置要读胶囊的意图坐标 _x/_y：提醒触发时胶囊可能还没映射完，
         # winfo_x/y() 会拿到 0，气泡就跑到屏幕左上角
         mx, my = getattr(mini, "_x", None), getattr(mini, "_y", None)
@@ -6522,10 +6965,17 @@ class ReminderBubble(tk.Toplevel):
         self._x, self._y = x, y
         self.cv = tk.Canvas(self, bg=self.bgt, highlightthickness=0, bd=0)
         self.cv.pack(fill="both", expand=True)
+        self._content()
+        set_win_alpha(self, 1.0, alpha_level(mini.pet))
+        pop_in(self, level=alpha_level(mini.pet))
+
+    def _content(self):
+        """重绘气泡全部内容：拖拽改尺寸后文字与按钮重新居中。"""
+        self.cv.delete("all")
         self._paint()
         top = self.M + (0 if self._arrow_bottom else px(10))
         bottom = self.H - self.M - (px(10) if self._arrow_bottom else 0)
-        title = "便签提醒" if kind == "memo" else "待办提醒"
+        title = "便签提醒" if self.kind == "memo" else "待办提醒"
         self.cv.create_text(self.W // 2, top + px(20), text=title,
                             fill="#FFFFFF", font=_font(FS["head"], "bold"))
         # 已经按像素折好行，create_text 不再传 width（传 width 会按字符数二次折行）
@@ -6538,8 +6988,6 @@ class ReminderBubble(tk.Toplevel):
                          radius=px(8), fg="#FFFFFF", surface=ACCENT_C,
                          font=_font(FS["small"]))
         self.cv.create_window(self.W // 2, bottom - px(18), window=btn)
-        set_win_alpha(self, 1.0, alpha_level(mini.pet))
-        pop_in(self, level=alpha_level(mini.pet))
 
     def _paint(self):
         M, W, H = self.M, self.W, self.H
