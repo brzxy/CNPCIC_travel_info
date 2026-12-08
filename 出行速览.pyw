@@ -2530,20 +2530,24 @@ class SettingsWin(tk.Toplevel, RoundWin):
         # 主题色：HSV 色相环无级滑动条（整条色域任选，自动保证白字可读）
         r = row()
         tk.Label(r, text="主题色", bg=BG, fg=TEXT, font=_font(FS["head"]), anchor="w").pack(side="left")
-        hbar = tk.Canvas(r, width=px(150), height=px(20), bg=BG,
+        hbar = tk.Canvas(r, width=px(178), height=px(24), bg=BG,
                          highlightthickness=0, bd=0)
         hbar.pack(side="right")
+        hbar._no_drag = True          # 滑块拖动时不要带着整个窗口跑
         self._hue_bar = hbar
-        self._hue_w = px(150)
+        self._hue_w = px(178)
 
         def draw_hue_bar(cur_h):
             hbar.delete("all")
             for x in range(self._hue_w):
                 col = _hue_color(x * 360.0 / max(1, self._hue_w - 1))
-                hbar.create_line(x, 2, x, px(18), fill=col)
-            cx = clamp(int(cur_h / 360.0 * self._hue_w), 2, self._hue_w - 2)
-            hbar.create_line(cx, 0, cx, px(20), fill="#FFFFFF", width=3)
-            hbar.create_line(cx, 0, cx, px(20), fill="#1B1F24", width=1)
+                hbar.create_line(x, 3, x, px(21), fill=col)
+            cx = clamp(int(cur_h / 360.0 * self._hue_w), 3, self._hue_w - 3)
+            # 滑块加宽成小圆角把手，便于按住拖动
+            hbar.create_rectangle(cx - px(5), 0, cx + px(5), px(24),
+                                  fill="#FFFFFF", outline="#FFFFFF")
+            hbar.create_line(cx - px(2), 2, cx - px(2), px(22), fill="#1B1F24", width=1)
+            hbar.create_line(cx + px(2), 2, cx + px(2), px(22), fill="#1B1F24", width=1)
 
         def on_hue(event):
             h = clamp(float(event.x), 0, self._hue_w - 1) * 360.0 / max(1, self._hue_w - 1)
@@ -2624,7 +2628,12 @@ class SettingsWin(tk.Toplevel, RoundWin):
                 info = json.loads(_http_get(UPDATE_RAW + "/version.json").decode("utf-8-sig"))
                 remote = int(info.get("build", 0))
                 if remote <= APP_BUILD:
-                    self.after(0, lambda: self.pet._toast("已是最新版本 %s" % APP_VERSION))
+                    released = (str(info.get("date") or info.get("updated") or "")
+                                .strip()[:32])
+                    msg = "已是最新版本 %s" % APP_VERSION
+                    if released:
+                        msg += "（%s更新）" % released
+                    self.after(0, lambda m=msg: self.pet._toast(m))
                     return
                 raw = _http_get(UPDATE_RAW + "/" + urllib.parse.quote(UPDATE_SCRIPT_NAME))
                 text = raw.decode("utf-8-sig").replace("\r\n", "\n")
@@ -3103,7 +3112,7 @@ class Pet(tk.Tk, RoundWin):
     def _draggable(self, widget):
         # 交互控件（输入框、滑块、下拉、复选等）一律不参与拖窗口，否则滑动字号滑块
         # 或点下拉时整个窗口会跟着跑
-        if getattr(widget, "is_button", False):
+        if getattr(widget, "is_button", False) or getattr(widget, "_no_drag", False):
             return False
         if isinstance(widget, (tk.Entry, tk.Scale, tk.OptionMenu, tk.Menubutton,
                                tk.Spinbox, tk.Listbox, tk.Text, tk.Checkbutton,
