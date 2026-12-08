@@ -1362,7 +1362,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v4"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 20261209           # 构建号：检查更新用它比大小（每次发新版必须调大）
+APP_BUILD = 20261210           # 构建号：检查更新用它比大小（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -2775,8 +2775,10 @@ class Pet(tk.Tk, RoundWin):
         self._enable_drop()
         pop_in(self, level=alpha_level(self))
         self.refresh(force=True)
+        self._sync_extras()
         self._fit()
-        self.after(800, self.fetch_outlook_async)   # 启动后顺手从 Outlook 取一次最新表
+        self.after(800, self.fetch_outlook_async)
+        self.after(3000, self._alarm_tick)   # 启动后顺手从 Outlook 取一次最新表
         self.cv.bind("<Button-3>", self._on_header_right)   # 标题栏右键 -> 设置
         self._schedule_auto_refresh()               # 每 N 小时自动从 Outlook 取表
         self._apply_always_top()                    # 始终置顶开关
@@ -2793,6 +2795,11 @@ class Pet(tk.Tk, RoundWin):
         "always_top": True,            # 始终置顶
         "auto_start": False,           # 开机自启动
         "abnormal_leave_days": 60,     # 离开多少天算「已离开」
+        "memo_on": False,              # 主界面备忘录便签开关
+        "memo_text": "",               # 备忘录内容
+        "alarm_on": False,             # 主界面闹钟开关
+        "alarm_time": "09:00",         # 闹钟时间 HH:MM
+        "alarm_text": "",              # 闹钟提醒文字
     }
 
     def load_cfg(self):
@@ -2902,7 +2909,8 @@ class Pet(tk.Tk, RoundWin):
             except Exception:
                 pass
         # 翻页按钮：主题色最浅一档 + 主题色文字（深了会压过卡片）
-        for b in (getattr(self, "btn_up", None), getattr(self, "btn_down", None)):
+        for b in (getattr(self, "btn_up", None), getattr(self, "btn_today", None),
+                  getattr(self, "btn_down", None)):
             if b is None:
                 continue
             try:
@@ -3006,11 +3014,11 @@ class Pet(tk.Tk, RoundWin):
                                       hover=HEAD_BTN_HOVER_C, radius=px(13), surface=_header_surface,
                                       font=_font(FS["small"]))
         Tooltip(self.btn_refresh, "点我重新读取出行表\n把出行信息 Excel 拖到窗口上也可以刷新")
-        self.btn_cleanup = FlatButton(self.cv, "清理", command=self.show_cleanup,
-                                      width=px(40), height=px(26), bg=HEAD_BTN_C,
+        self.btn_cleanup = FlatButton(self.cv, "更多功能", command=self.show_more,
+                                      width=px(66), height=px(26), bg=HEAD_BTN_C,
                                       hover=HEAD_BTN_HOVER_C, radius=px(13), surface=_header_surface,
                                       font=_font(FS["small"]))
-        Tooltip(self.btn_cleanup, "一键批量清理长期未更新行程的人员（离开>%d天）" % self.abnormal_days)
+        Tooltip(self.btn_cleanup, "更多功能：清理 / 备忘录 / 闹钟")
         self.btn_mini = FlatButton(self.cv, "—", command=self.minimize,
                                    width=px(28), height=px(26), bg=HEAD_BTN_C,
                                    hover=HEAD_BTN_HOVER_C, radius=px(13), surface=_header_surface,
@@ -3021,10 +3029,10 @@ class Pet(tk.Tk, RoundWin):
         右侧 最小化 + 关闭 紧挨在一起（窗口控制类），与刷新分离避免误触。
         所有坐标都加上 M（投影边距），保证控件落在白色面板内而非透明留白上。"""
         y = self.M + px(HEAD_H) // 2
-        self.cv.create_text(self.M + px(96), y, text=fmt_date_cn(self.today),
+        self.cv.create_text(self.M + px(62), y, text=fmt_date_cn(self.today),
                             anchor="w", fill="#CFE0FF", font=_font(FS["small"]))
-        self.cv.create_window(self.M + px(196), y, window=self.btn_refresh)
-        self.cv.create_window(self.M + px(244), y, window=self.btn_cleanup)
+        self.cv.create_window(self.M + px(148), y, window=self.btn_refresh)
+        self.cv.create_window(self.M + px(205), y, window=self.btn_cleanup)
         # 与关闭按钮拉开距离：关闭中心在 W-M-24（左边缘 W-M-38），
         # 最小化放 W-M-64（右边缘 W-M-50），中间留 12px，不再挤在一起
         self.cv.create_window(self.W - self.M - px(64), y, window=self.btn_mini)
@@ -3096,6 +3104,10 @@ class Pet(tk.Tk, RoundWin):
         self.btn_down = FlatButton(pg, "未来 ▼", command=lambda: self._page(1),
                                    width=side_w, **btn_opt)
         self.btn_down.pack(side="right")
+
+        # 更多功能常驻区（备忘录便签 / 闹钟入口，勾选后显示在这里）
+        self.extra_frame = tk.Frame(b, bg=BG)
+        self.extra_frame.pack(fill="x", padx=pad, pady=(px(6), 0))
 
         # 底部状态栏（浅蓝底，避免文字直接浮在透明区上看不清）
         foot = tk.Frame(b, bg=BG)
@@ -3734,8 +3746,230 @@ class Pet(tk.Tk, RoundWin):
         if s.get("tip"):
             s["tip"].text = self._day_tip_text(day)
 
+    # ------------------------------------------------ 更多功能：清理 / 备忘录 / 闹钟
+    def show_more(self):
+        """标题栏「更多功能」-> 主题色泡泡菜单：清理 / 备忘录 / 闹钟（后两项带主题色勾选框）。"""
+        # 同一时刻只留一个左侧弹窗
+        if self._popup and self._popup.winfo_exists():
+            try:
+                self._popup.destroy()
+            except Exception:
+                pass
+        w = Popup(self, "更多功能", px(212), px(214))
+        self._popup = w
+        b = w.body
+        pad = px(14)
+        opt = dict(height=px(30), radius=px(9), surface=BG, font=_font(FS["small"]))
+
+        def row(label, desc, checked, toggle, direct=None):
+            r = tk.Frame(b, bg=BG)
+            r.pack(fill="x", padx=pad, pady=(px(5), 0))
+            if direct is not None:
+                # 无勾选框：整行是一个按钮（清理）
+                btn = FlatButton(r, label, command=direct, width=px(180),
+                                 bg=_mix(ACCENT_C, BG, 0.86), hover=_mix(ACCENT_C, BG, 0.72),
+                                 fg=ACCENT_C, **opt)
+                btn.pack(side="left")
+                return
+            # 主题色勾选框：选中填主题色 + 白勾，未选中浅底空框
+            cb = FlatButton(r, "✓" if checked else "", command=toggle,
+                            width=px(26),
+                            bg=ACCENT_C if checked else _mix(ACCENT_C, BG, 0.86),
+                            hover=_mix(ACCENT_C, BG, 0.7),
+                            fg="#FFFFFF" if checked else ACCENT_C,
+                            radius=px(7), surface=BG, font=_font(FS["small"]))
+            cb.pack(side="left")
+            tk.Label(r, text=label, bg=BG, fg=TEXT, font=_font(FS["head"]),
+                     anchor="w").pack(side="left", padx=(px(8), 0))
+            tip = tk.Label(b, text=desc, bg=BG, fg=SUB, font=_font(FS["small"]),
+                           anchor="w", wraplength=px(184), justify="left")
+            tip.pack(fill="x", padx=pad + px(2), pady=(px(1), 0))
+
+        row("清理", "", False, None, direct=self._more_cleanup)
+        row("备忘录", "在主界面显示可编辑便签，内容自动保存", bool(self.cfg.get("memo_on")),
+            self._toggle_memo)
+        row("闹钟", "自定义时间与提醒文字，到点弹出主题色提醒", bool(self.cfg.get("alarm_on")),
+            self._toggle_alarm)
+        w.fit_to(b.winfo_reqheight())
+
+    def _more_cleanup(self):
+        try:
+            self._popup.destroy()
+        except Exception:
+            pass
+        self._popup = None
+        self.show_cleanup()
+
+    def _toggle_memo(self):
+        self.cfg["memo_on"] = not bool(self.cfg.get("memo_on"))
+        self.save_cfg()
+        self._sync_extras()
+        self.show_more()          # 重开菜单，让勾选框状态刷新
+
+    def _toggle_alarm(self):
+        self.cfg["alarm_on"] = not bool(self.cfg.get("alarm_on"))
+        self.save_cfg()
+        self._sync_extras()
+        self.show_more()
+
+    def _sync_extras(self):
+        """按配置重建主界面常驻区（备忘录 / 闹钟）。"""
+        f = self.extra_frame
+        for c in list(f.winfo_children()):
+            c.destroy()
+        if self.cfg.get("memo_on"):
+            self._make_memo_card(f)
+        if self.cfg.get("alarm_on"):
+            self._make_alarm_card(f)
+
+    def _make_memo_card(self, parent):
+        cw = self.cw
+        card = RoundCard(parent, radius=9, fill=TINT_FOOT, outline=TINT_FOOT_BD,
+                         bg=BG, width=cw, height=px(66))
+        card.pack(fill="x")
+        tk.Label(card, text="备忘录", bg=TINT_FOOT, fg=ACCENT_C,
+                 font=_font(FS["small"]), anchor="w").place(x=px(12), y=px(5), width=cw - px(24), height=px(16))
+        txt = tk.Text(card, bd=0, highlightthickness=0, bg=TINT_FOOT, fg=TEXT,
+                      font=_font(FS["small"]), wrap="word", relief="flat")
+        txt.place(x=px(10), y=px(24), width=cw - px(20), height=px(36))
+        txt.insert("1.0", self.cfg.get("memo_text") or "")
+
+        def save():
+            self.cfg["memo_text"] = txt.get("1.0", "end").rstrip("\n")
+            self.save_cfg()
+        txt.bind("<FocusOut>", lambda e: save())
+        txt.bind("<KeyRelease>", lambda e: save())
+        # Text 也纳入拖拽排除，写字时别把窗口拖跑
+        txt._no_drag = True
+
+    def _make_alarm_card(self, parent):
+        cw = self.cw
+        card = RoundCard(parent, radius=9, fill=TINT_FOOT, outline=TINT_FOOT_BD,
+                         bg=BG, width=cw, height=px(50), command=self._edit_alarm)
+        card.pack(fill="x", pady=(px(5), 0))
+        tk.Label(card, text="闹钟", bg=TINT_FOOT, fg=TEXT,
+                 font=_font(FS["head"]), anchor="w").place(x=px(12), y=px(5), width=px(60), height=px(20))
+        tm = tk.Label(card, text=self.cfg.get("alarm_time") or "09:00", bg=TINT_FOOT,
+                      fg=ACCENT_C, font=_font(FS["head"], "bold"), anchor="e")
+        tm.place(x=cw - px(84), y=px(5), width=px(72), height=px(20))
+        msg = tk.Label(card, text=self.cfg.get("alarm_text") or "点此设置提醒内容",
+                       bg=TINT_FOOT, fg=SUB, font=_font(FS["small"]), anchor="w")
+        msg.place(x=px(12), y=px(27), width=cw - px(24), height=px(18))
+
+    def _edit_alarm(self):
+        """编辑闹钟时间与文字（左侧弹窗）。"""
+        if self._popup and self._popup.winfo_exists():
+            try:
+                self._popup.destroy()
+            except Exception:
+                pass
+        w = Popup(self, "设置闹钟", px(240), px(200))
+        self._popup = w
+        b = w.body
+        pad = px(16)
+
+        r1 = tk.Frame(b, bg=BG); r1.pack(fill="x", padx=pad, pady=(px(10), 0))
+        tk.Label(r1, text="时间", bg=BG, fg=TEXT, font=_font(FS["head"])).pack(side="left")
+        hh = tk.Spinbox(r1, from_=0, to=23, width=3, format="%02.0f",
+                        font=_font(FS["head"]), relief="flat", bd=1)
+        hh.pack(side="left", padx=(px(10), px(2)))
+        tk.Label(r1, text=":", bg=BG, fg=TEXT, font=_font(FS["head"])).pack(side="left")
+        mm = tk.Spinbox(r1, from_=0, to=59, width=3, format="%02.0f",
+                        font=_font(FS["head"]), relief="flat", bd=1)
+        mm.pack(side="left", padx=px(2))
+        cur = str(self.cfg.get("alarm_time") or "09:00").split(":")
+        hh.delete(0, "end"); hh.insert(0, cur[0] if len(cur) == 2 else "09")
+        mm.delete(0, "end"); mm.insert(0, cur[1] if len(cur) == 2 else "00")
+
+        r2 = tk.Frame(b, bg=BG); r2.pack(fill="x", padx=pad, pady=(px(12), 0))
+        tk.Label(r2, text="提醒", bg=BG, fg=TEXT, font=_font(FS["head"])).pack(side="left")
+        ent = tk.Entry(r2, bd=1, relief="flat", font=_font(FS["small"]),
+                       bg=BG, fg=TEXT, insertbackground=ACCENT_C)
+        ent.pack(side="left", fill="x", expand=True, padx=(px(10), 0))
+        ent.insert(0, self.cfg.get("alarm_text") or "")
+
+        def save():
+            try:
+                h = int(hh.get()) % 24; m = int(mm.get()) % 60
+            except Exception:
+                h, m = 9, 0
+            self.cfg["alarm_time"] = "%02d:%02d" % (h, m)
+            self.cfg["alarm_text"] = ent.get().strip()
+            self.cfg["alarm_fired"] = ""     # 改时间后允许当天再次提醒
+            self.save_cfg()
+            self._sync_extras()
+            self._toast("闹钟已设：%s %s" % (self.cfg["alarm_time"], self.cfg["alarm_text"] or "（无文字）"))
+            try:
+                w.destroy()
+            except Exception:
+                pass
+            self._popup = None
+
+        rb = tk.Frame(b, bg=BG); rb.pack(fill="x", padx=pad, pady=(px(14), 0))
+        FlatButton(rb, "保存", command=save, width=px(90), height=px(28),
+                   bg=ACCENT_C, hover=_mix(ACCENT_C, "#000000", 0.15), radius=px(9),
+                   surface=BG, font=_font(FS["head"])).pack(side="right")
+        w.fit_to(b.winfo_reqheight())
+
+    def _alarm_tick(self):
+        """每 20 秒检查一次：到点且当天未提醒过 -> 弹主题色提醒窗。"""
+        try:
+            if self.cfg.get("alarm_on"):
+                now = dt.datetime.now()
+                hhmm = now.strftime("%H:%M")
+                today = now.strftime("%Y-%m-%d")
+                target = str(self.cfg.get("alarm_time") or "")
+                if hhmm == target and self.cfg.get("alarm_fired") != today:
+                    self.cfg["alarm_fired"] = today
+                    self.save_cfg()
+                    self._ring_alarm()
+        except Exception:
+            pass
+        self.after(20000, self._alarm_tick)
+
+    def _ring_alarm(self):
+        """弹出主题色闹钟提醒窗（置顶，点击关闭）。"""
+        try:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        except Exception:
+            pass
+        w = tk.Toplevel(self)
+        w.overrideredirect(True)
+        w.attributes("-topmost", True)
+        trans = False
+        try:
+            w.attributes("-transparentcolor", MASK)
+            trans = True
+        except Exception:
+            pass
+        bgt = MASK if trans else BG
+        w.configure(bg=bgt)
+        PW, PH = px(300), px(130)
+        sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
+        x = clamp(self.winfo_x(), 4, max(4, sw - PW - 4))
+        y = clamp(self.winfo_y() + self.winfo_height() + px(8), 4, max(4, sh - PH - 8))
+        w.geometry("%dx%d+%d+%d" % (PW, PH, x, y))
+        cv = tk.Canvas(w, bg=bgt, highlightthickness=0, bd=0)
+        cv.pack(fill="both", expand=True)
+        M = px(0)
+        cv.create_polygon(round_polygon(M + 1, M + 1, PW - M - 2, PH - M - 2, px(14)),
+                          fill=ACCENT_C, outline="", smooth=1)
+        cv.create_text(PW // 2, px(34), text="闹钟提醒", fill="#FFFFFF",
+                       font=_font(FS["head"], "bold"))
+        msg = self.cfg.get("alarm_text") or "时间到了"
+        cv.create_text(PW // 2, px(66), text=msg, fill="#FFFFFF",
+                       font=_font(FS["small"]), width=PW - px(32), justify="center")
+        close = FlatButton(cv, "知道了", command=w.destroy, width=px(90), height=px(26),
+                           bg=_mix(ACCENT_C, "#FFFFFF", 0.28), hover=_mix(ACCENT_C, "#FFFFFF", 0.4),
+                           radius=px(9), fg="#FFFFFF", surface=ACCENT_C, font=_font(FS["small"]))
+        cv.create_window(PW // 2, px(103), window=close)
+        w.after(20000, lambda: w.destroy() if w.winfo_exists() else None)
+
     def _page(self, direction):
         """上下翻页：每次整块平移 3 天（看过去 / 未来的出行）。带自上而下依次翻牌动画。"""
+
+
         if getattr(self, "_paging", False):
             return
         self._paging = True
