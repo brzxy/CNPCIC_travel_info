@@ -2579,6 +2579,7 @@ class SettingsWin(tk.Toplevel, RoundWin):
             pet.apply_settings_live()
             pet.save_cfg()
             draw_hue_bar(h)
+            return "break"      # 阻断冒泡：不要穿透触发下层/全局拖拽
 
         hbar.bind("<Button-1>", on_hue)
         hbar.bind("<B1-Motion>", on_hue)
