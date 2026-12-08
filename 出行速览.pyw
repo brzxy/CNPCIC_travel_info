@@ -118,8 +118,8 @@ def px(v):
     return int(round(v * S))
 
 def fpx(v):
-    """按 DPI + 用户字号倍率缩放：便签图标要跟着设置里的字体一起变大变小。"""
-    return int(round(v * S * FONT_SCALE))
+    """图标尺寸：DPI × 字号倍率 × 图标倍率，两个滑块都能调且始终同步字体。"""
+    return int(round(v * S * FONT_SCALE * ICON_SCALE))
 
 
 # ============================================================ 路径
@@ -1424,6 +1424,7 @@ SOFT_BLUE_BD = "#D7E3FB"
 
 SHADOW = px(0)               # 投影改用系统 DWM（CS_DROPSHADOW），不再占内部边距
 FONT_SCALE = 1.0             # 用户可调字号倍率（设置里改，范围 0.7~1.6）
+ICON_SCALE = 1.0             # 用户可调图标倍率（设置里改，范围 0.6~1.6）
 # 主题色当前生效值（主题色可在设置里换；绘制统一读这些全局变量）
 ACCENT_C = ACCENT
 HEADER_A_C = HEADER_A
@@ -1439,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 20261214           # 构建号：检查更新用它比大小（每次发新版必须调大）
+APP_BUILD = 20261215           # 构建号：检查更新用它比大小（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -1654,7 +1655,7 @@ def _mix(c1, c2, t):
 
 def apply_theme(cfg):
     """根据配置刷新主题色与字号倍率（设置页改色/字号时实时调用）。"""
-    global FONT_SCALE, ACCENT_C, HEADER_A_C, HEADER_B_C
+    global FONT_SCALE, ICON_SCALE, ACCENT_C, HEADER_A_C, HEADER_B_C
     global HEAD_BTN_C, HEAD_BTN_HOVER_C, HEAD_BTN_BASE_C
     global HEADER_MID_C, TINT_PAGER, TINT_PAGER_HOVER, TINT_FOOT, TINT_FOOT_BD
     try:
@@ -1662,6 +1663,11 @@ def apply_theme(cfg):
     except Exception:
         FONT_SCALE = 1.0
     FONT_SCALE = clamp(FONT_SCALE, 0.7, 1.6)
+    try:
+        ICON_SCALE = float(cfg.get("icon_scale", 1.0))
+    except Exception:
+        ICON_SCALE = 1.0
+    ICON_SCALE = clamp(ICON_SCALE, 0.6, 1.6)
     acc = cfg.get("accent") or ACCENT
     if not isinstance(acc, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", acc):
         acc = ACCENT
@@ -2738,6 +2744,19 @@ class SettingsWin(tk.Toplevel, RoundWin):
                       troughcolor=CARD, activebackground=ACCENT_C, command=on_font)
         sc.pack(side="right")
 
+        # 图标大小（与字号独立；布局间距按两者实际尺寸自动让开）
+        r = row()
+        tk.Label(r, text="图标大小", bg=BG, fg=TEXT, font=_font(FS["head"]), anchor="w").pack(side="left")
+        ival = tk.DoubleVar(value=float(pet.cfg.get("icon_scale", 1.0)))
+
+        def on_icon(v):
+            pet.cfg["icon_scale"] = round(float(v), 2)
+            pet.apply_settings_live()
+        isc = tk.Scale(r, from_=0.6, to=1.6, resolution=0.05, orient="horizontal",
+                       length=px(140), variable=ival, showvalue=0, bg=BG, fg=SUB,
+                       troughcolor=CARD, activebackground=ACCENT_C, command=on_icon)
+        isc.pack(side="right")
+
         # 自动刷新间隔
         r = row()
         tk.Label(r, text="自动刷新间隔", bg=BG, fg=TEXT, font=_font(FS["head"]), anchor="w").pack(side="left")
@@ -2995,6 +3014,7 @@ class Pet(tk.Tk, RoundWin):
         "outlook_folder": "Administration",
         "auto_refresh_hours": 12,       # 0 = 关闭自动刷新
         "font_scale": 1.0,             # 字号倍率
+        "icon_scale": 1.0,             # 图标倍率（与字号独立调节）
         "accent": "#2F6FED",           # 主题色
         "always_top": True,            # 始终置顶
         "auto_start": False,           # 开机自启动
@@ -4257,29 +4277,67 @@ class Pet(tk.Tk, RoundWin):
     def _build_memo_module(self, parent, big):
         self._notes_scroll(parent, big)
 
+    # 便签字号从页面统一字号表派生：大模块高一档、小模块低一档。
+    NOTE_FS = {"big": FS["head"], "small": FS["body"]}
+    NOTE_ICON = 14                      # 图标 14px 基准，随字体倍率缩放
+
+    def _note_font(self, done=False, big=True):
+        """便签正文字体；完成态加删除线，字号始终随字体倍率变化。"""
+        size = self.NOTE_FS["big" if big else "small"]
+        kw = {"family": FAMILY,
+              "size": max(7, int(round(size * S * FONT_SCALE)))}
+        if done:
+            kw["overstrike"] = 1
+        return tkfont.Font(**kw)
+
+    def _note_icon_font(self):
+        """图标字形随两个滑块一起缩放，始终装得进图标框。"""
+        return _font(max(8, int(round(11 * ICON_SCALE))))  # _font() 已含字号倍率
+
+    def _note_layout(self, note, big):
+        """统一算折行宽度/真实行高/卡片高度；间距随图标实际尺寸放大，绝不挤在一起。"""
+        f = self._note_font(big=big)
+        ico = fpx(self.NOTE_ICON)
+        gap = max(px(6), int(round(ico * 0.30)))   # 图标越大，间距越宽
+        chk = ico + gap
+        if big:
+            # 大模块图标独占顶部一行，文字上下留白相等 → 文字落在卡片正中
+            txt_w = max(px(14), self.cw - px(46) - ico)
+        else:
+            # 小模块图标在右上与正文同行，正文先扣掉四个图标和彼此间距
+            txt_w = max(px(14), self.cw - px(46) - chk - 4 * ico - 4 * gap)
+        lines = len(self._wrap_cjk(note.get("text") or " ", txt_w, f).split("\n"))
+        line_h = max(px(14), int(f.metrics("linespace")))   # 用字体真实行高
+        text_h = lines * line_h + px(2)                     # 给字体下沿留 2px
+        # 上限跟着倍率放大，否则拉大字号后卡片不够高，文字会被挤回图标区
+        zoom = max(FONT_SCALE, ICON_SCALE)
+        if big:
+            top = ico + gap + px(5)     # 图标栏加高后仍与正文留出空隙
+            need = 2 * top + text_h
+            h = int(clamp(need, px(50), max(int(px(172) * zoom), need)))
+        else:
+            top = 0
+            need = text_h + 2 * gap
+            h = int(clamp(need, px(36), max(int(px(92) * zoom), need)))
+        text_y = max(0, (h - text_h) // 2)                  # 整张便签垂直正中
+        return f, txt_w, lines, line_h, top, text_h, h, ico, gap, text_y
+
     def _note_height(self, note, big):
         """按内容多少算便签高度：短便签紧凑、长便签长开，超过上限由滚动区接管。"""
-        f = tkfont.Font(family=FAMILY, size=max(7, int(round(FS["small"] * S))))
-        wid = self.cw - px(46) - px(20)
-        # _wrap_cjk() 返回带换行的字符串，必须先拆成行再计数；
-        # 直接 len() 会数成字符数，长句被误判成很多行、便签被撑得过高。
-        lines = len(self._wrap_cjk(note.get("text") or " ", wid, f).split("\n"))
-        line_h = px(15)
-        if big:
-            return int(clamp(px(36) + lines * line_h, px(64), px(172)))
-        return int(clamp(px(22) + lines * line_h, px(44), px(92)))
+        return self._note_layout(note, big)[6]
 
     def _render_note(self, parent, note, big):
+        (fmsg, txt_w, lines, line_h, top, text_h, h,
+         ico, gap, text_y) = self._note_layout(note, big)
         color = note.get("color") or self.NOTE_COLORS[0]
-        h = self._note_height(note, big)
         card = RoundCard(parent, radius=8, fill=color,
                          outline=_mix(color, "#000000", 0.12), bg=BG)
-        card.pack(fill="x", pady=(0, px(4)))
+        card.pack(fill="x", pady=(0, px(6)))
         card.config(height=h)
         wid = self.cw - px(46)
         if big:
             bar = tk.Frame(card, bg=color)
-            bar.place(x=px(6), y=px(3), width=wid, height=fpx(22))
+            bar.place(x=px(6), y=px(3), width=wid, height=ico + px(6))
             for c in self.NOTE_COLORS:
                 dot = tk.Label(bar, text="●", fg=c, bg=color, cursor="hand2",
                                font=_font(FS["small"]))
@@ -4289,7 +4347,7 @@ class Pet(tk.Tk, RoundWin):
             rtxt = self._repeat_text(note)
             # 从右往左 pack：✕ → 🔁 → ⏰ → 📅，视觉左到右就是 📅 ⏰ 🔁 ✕
             dele = tk.Label(bar, text="✕", fg="#8A6D3B", bg=color, cursor="hand2",
-                            font=_font(12))
+                            font=self._note_icon_font())
             dele.bind("<Button-1>", lambda e: self._note_delete(note))
             dele._no_drag = True
             dele.pack(side="right")
@@ -4297,63 +4355,80 @@ class Pet(tk.Tk, RoundWin):
                 tk.Label(bar, text=rtxt, bg=color, fg="#8A6D3B",
                          font=_font(FS["tiny"]), cursor="hand2").pack(side="right", padx=(0, px(2)))
             rec = tk.Label(bar, text="🔁", fg=ACCENT_C if rtxt else "#8A6D3B",
-                           bg=color, cursor="hand2", font=_font(12))
+                           bg=color, cursor="hand2", font=self._note_icon_font())
             rec.bind("<Button-1>", lambda e: self._edit_note_repeat(note))
             rec._no_drag = True
             rec.pack(side="right")
             Tooltip(rec, ("重复：" + rtxt) if rtxt else "设置重复周期，点此修改")
             clock = tk.Label(bar, text="⏰", fg="#8A6D3B", bg=color, cursor="hand2",
-                             font=_font(12))
+                             font=self._note_icon_font())
             clock.bind("<Button-1>", lambda e: self._edit_note_time(note))
             clock._no_drag = True
             clock.pack(side="right")
             Tooltip(clock, ("提醒时间 " + note["time"] + "，点此修改") if note.get("time")
                     else "设置提醒时间，点此修改")
             cal = tk.Label(bar, text="📅", fg="#8A6D3B", bg=color, cursor="hand2",
-                           font=_font(12))
+                           font=self._note_icon_font())
             cal.bind("<Button-1>", lambda e: self._edit_note_date(note))
             cal._no_drag = True
             cal.pack(side="right")
             Tooltip(cal, ("提醒日期 " + note["date"] + "，点此修改") if note.get("date")
                     else "设置提醒日期，点此修改")
-            ty, th = px(28), h - px(32)
         else:
-            ico_w, ico_h, gap = fpx(20), fpx(20), fpx(2)
+            ico_w, ico_h = ico, ico + px(6)   # 框高留足，emoji 底部不被裁
+            ico_y = max(0, (h - ico_h) // 2)
             right = self.cw - px(8)
             places = {}
             for key in ("dele", "rec", "clock", "cal"):   # 从右往左排：✕ 🔁 ⏰ 📅
                 places[key] = right - ico_w
                 right -= ico_w + gap
             cal = tk.Label(card, text="📅", fg="#8A6D3B", bg=color, cursor="hand2",
-                           font=_font(12))
-            cal.place(x=places["cal"], y=px(2), width=ico_w, height=ico_h)
+                           font=self._note_icon_font())
+            cal.place(x=places["cal"], y=ico_y, width=ico_w, height=ico_h)
             cal.bind("<Button-1>", lambda e: self._edit_note_date(note))
             cal._no_drag = True
             Tooltip(cal, ("提醒日期 " + note["date"] + "，点此修改") if note.get("date")
                     else "设置提醒日期，点此修改")
             rtxt = self._repeat_text(note)
             rec = tk.Label(card, text="🔁", fg=ACCENT_C if rtxt else "#8A6D3B",
-                           bg=color, cursor="hand2", font=_font(12))
-            rec.place(x=places["rec"], y=px(2), width=ico_w, height=ico_h)
+                           bg=color, cursor="hand2", font=self._note_icon_font())
+            rec.place(x=places["rec"], y=ico_y, width=ico_w, height=ico_h)
             rec.bind("<Button-1>", lambda e: self._edit_note_repeat(note))
             rec._no_drag = True
             Tooltip(rec, ("重复：" + rtxt) if rtxt else "设置重复周期，点此修改")
             clock = tk.Label(card, text="⏰", fg="#8A6D3B", bg=color, cursor="hand2",
-                             font=_font(12))
-            clock.place(x=places["clock"], y=px(2), width=ico_w, height=ico_h)
+                             font=self._note_icon_font())
+            clock.place(x=places["clock"], y=ico_y, width=ico_w, height=ico_h)
             clock.bind("<Button-1>", lambda e: self._edit_note_time(note))
             clock._no_drag = True
             Tooltip(clock, ("提醒时间 " + note["time"] + "，点此修改") if note.get("time")
                     else "设置提醒时间，点此修改")
             dele = tk.Label(card, text="✕", fg="#8A6D3B", bg=color, cursor="hand2",
-                            font=_font(12))
-            dele.place(x=places["dele"], y=px(2), width=ico_w, height=ico_h)
+                            font=self._note_icon_font())
+            dele.place(x=places["dele"], y=ico_y, width=ico_w, height=ico_h)
             dele.bind("<Button-1>", lambda e: self._note_delete(note))
             dele._no_drag = True
-            ty, th = px(24), h - px(28)
-        txt = tk.Text(card, bd=0, highlightthickness=0, bg=color, fg="#4A3B12",
-                      font=_font(FS["small"]), wrap="word", relief="flat")
-        txt.place(x=px(8), y=ty, width=wid, height=max(px(14), th))
+        done = bool(note.get("done"))
+        # 空便签不给勾选框：写着内容的才需要标记完成。
+        # 文字和勾选框都按整张卡片垂直居中；小模块正文宽度已先扣掉图标区。
+        has_text = bool((note.get("text") or "").strip())
+        if has_text:
+            chk_w = ico
+            txt_x = px(8) + ico + gap
+            chk_y = text_y + max(0, (text_h - chk_w) // 2)
+            chk = tk.Label(card, text="☑" if done else "☐", bg=color,
+                           fg=ACCENT_C if done else "#8A6D3B", cursor="hand2",
+                           font=_font(self.NOTE_FS["big" if big else "small"]))
+            chk.place(x=px(8), y=chk_y, width=chk_w, height=chk_w)
+            chk.bind("<Button-1>", lambda e: self._note_toggle_done(note))
+            chk._no_drag = True
+            Tooltip(chk, "已完成，点此恢复" if done else "标记完成")
+        else:
+            txt_x = px(8)
+        txt = tk.Text(card, bd=0, highlightthickness=0, bg=color,
+                      fg=SUB if done else "#4A3B12",
+                      font=self._note_font(done, big), wrap="char", relief="flat")
+        txt.place(x=txt_x, y=text_y, width=txt_w, height=text_h)
         txt.insert("1.0", note.get("text") or "")
 
         def save(_e=None):
@@ -4366,8 +4441,6 @@ class Pet(tk.Tk, RoundWin):
         txt.bind("<FocusOut>", save)
         txt.bind("<KeyRelease>", save)
         txt._no_drag = True
-        if not big:
-            Tooltip(txt, "点开可编辑整张便签")
 
     def _relayout_note(self):
         """便签内容变化后重建模块并重新贴合窗口高度（出行速览也会一并重渲染）。"""
@@ -4392,6 +4465,13 @@ class Pet(tk.Tk, RoundWin):
         self.save_cfg()
         self._rebuild_modules()
         self._fit()
+
+    def _note_toggle_done(self, note):
+        """勾选/取消完成：完成的便签不再计入胶囊待办，也不再触发到点提醒。"""
+        note["done"] = not bool(note.get("done"))
+        note["fired"] = "" if note["done"] else note.get("fired", "")
+        self.save_cfg()
+        self._relayout_note()
 
     def _note_delete(self, note):
         notes = self.cfg.get("notes") or []
@@ -4500,12 +4580,12 @@ class Pet(tk.Tk, RoundWin):
             pass
 
     def _cd_icon(self, row, text, color, cmd, tip):
-        """小模块图标：20px 基准、随字体倍率缩放，与便签图标同一套尺寸。"""
-        box = tk.Frame(row, bg=BG, width=fpx(20), height=fpx(20))
+        """小模块图标：14px 基准、随字体倍率缩放，与便签图标同一套尺寸。"""
+        box = tk.Frame(row, bg=BG, width=fpx(14), height=fpx(14))
         box.pack(side="right", padx=(0, px(2)))
         box.pack_propagate(0)
         lab = tk.Label(box, text=text, bg=BG, fg=color, cursor="hand2",
-                       font=_font(12))
+                       font=self._note_icon_font())
         lab.pack(fill="both", expand=True)
         lab.bind("<Button-1>", lambda e: cmd())
         lab._no_drag = True
@@ -4828,6 +4908,8 @@ class Pet(tk.Tk, RoundWin):
             except Exception:
                 today = dt.date.today()
         if not str(note.get("text") or "").strip():
+            return False
+        if note.get("done"):                   # 勾选完成：不再计入待办、不再提醒
             return False
         rep = note.get("repeat") or {}
         unit = rep.get("unit") or ""
