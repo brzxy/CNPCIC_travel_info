@@ -1439,7 +1439,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 20261212           # 构建号：检查更新用它比大小（每次发新版必须调大）
+APP_BUILD = 20261213           # 构建号：检查更新用它比大小（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -4519,8 +4519,9 @@ class Pet(tk.Tk, RoundWin):
         # side=right 是先靠右的排最右：依次 pack ✕、↻、原时长、状态，
         # 视觉左到右才是「已完成 → 原时长 → 重复 → 删除」。
         # 大小模块都要有删除按钮；side=right 先 pack 的排最右
+        # 紧凑小模块里图标偏小，调大一档，仍随字体倍率缩放
         dele = tk.Label(row, text="✕", bg=BG, fg=SUB, cursor="hand2",
-                        font=_font(FS["small"]))
+                        font=_font(FS["small"] if big else FS["head"]))
         dele.pack(side="right", padx=(0, px(2)))
         dele.bind("<Button-1>", lambda e: self._countdown_delete(c))
         dele._no_drag = True
@@ -4535,7 +4536,7 @@ class Pet(tk.Tk, RoundWin):
                 rep.pack(side="right", padx=(0, px(4)))
             else:
                 rep = tk.Label(row, text="↻", bg=BG, fg=ACCENT_C, cursor="hand2",
-                               font=_font(FS["small"]))
+                               font=_font(FS["head"]))
                 rep.pack(side="right", padx=(0, px(3)))
                 rep.bind("<Button-1>", lambda e: self._restart_countdown(c))
                 Tooltip(rep, "重新开始倒计时")
