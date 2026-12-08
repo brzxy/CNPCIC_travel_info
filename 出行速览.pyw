@@ -1545,6 +1545,15 @@ def _hue_color(h):
     return col
 
 
+def _gh_file(path):
+    """从 GitHub API 读仓库文件（带 token，无 raw CDN 缓存）。"""
+    import base64
+    url = "https://api.github.com/repos/%s/%s/contents/%s" % (
+        UPDATE_OWNER, UPDATE_REPO, urllib.parse.quote(path))
+    data = json.loads(_http_get(url))
+    return base64.b64decode(data["content"])
+
+
 def _http_get(url, timeout=12):
     import urllib.request
     req = urllib.request.Request(url, headers={"User-Agent": "CNPCIC-Travel-Viewer/%s" % APP_VERSION})
@@ -2625,7 +2634,7 @@ class SettingsWin(tk.Toplevel, RoundWin):
 
         def work():
             try:
-                info = json.loads(_http_get(UPDATE_RAW + "/version.json").decode("utf-8-sig"))
+                info = json.loads(_gh_file("version.json").decode("utf-8-sig"))
                 remote = int(info.get("build", 0))
                 if remote <= APP_BUILD:
                     released = (str(info.get("date") or info.get("updated") or "")
@@ -2635,7 +2644,7 @@ class SettingsWin(tk.Toplevel, RoundWin):
                         msg += "（%s更新）" % released
                     self.after(0, lambda m=msg: self.pet._toast(m))
                     return
-                raw = _http_get(UPDATE_RAW + "/" + urllib.parse.quote(UPDATE_SCRIPT_NAME))
+                raw = _gh_file(UPDATE_SCRIPT_NAME)
                 text = raw.decode("utf-8-sig").replace("\r\n", "\n")
                 if "APP_BUILD" not in text or len(text) < 100000:
                     raise ValueError("下载内容不像完整脚本，已放弃")
