@@ -18,6 +18,7 @@ CNPCIC 休假助手 · 出行速览（桌面悬浮窗）
 """
 
 import os
+import io
 import re
 import sys
 import json
@@ -1547,7 +1548,7 @@ def _hue_color(h):
 def _http_get(url, timeout=12):
     import urllib.request
     req = urllib.request.Request(url, headers={"User-Agent": "CNPCIC-Travel-Viewer/%s" % APP_VERSION})
-    token_path = os.path.join(BASE_DIR, "数据", "update_token.txt")
+    token_path = os.path.join(DATA_DIR, "update_token.txt")
     if os.path.exists(token_path):
         try:
             token = io.open(token_path, encoding="utf-8").read().strip()
