@@ -1439,7 +1439,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 20261211           # 构建号：检查更新用它比大小（每次发新版必须调大）
+APP_BUILD = 20261212           # 构建号：检查更新用它比大小（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -4518,12 +4518,13 @@ class Pet(tk.Tk, RoundWin):
         self._cd_labels[id(c)] = tm
         # side=right 是先靠右的排最右：依次 pack ✕、↻、原时长、状态，
         # 视觉左到右才是「已完成 → 原时长 → 重复 → 删除」。
-        if big:
-            dele = tk.Label(row, text="✕", bg=BG, fg=SUB, cursor="hand2",
-                            font=_font(FS["small"]))
-            dele.pack(side="right", padx=(0, px(2)))
-            dele.bind("<Button-1>", lambda e: self._countdown_delete(c))
-            dele._no_drag = True
+        # 大小模块都要有删除按钮；side=right 先 pack 的排最右
+        dele = tk.Label(row, text="✕", bg=BG, fg=SUB, cursor="hand2",
+                        font=_font(FS["small"]))
+        dele.pack(side="right", padx=(0, px(2)))
+        dele.bind("<Button-1>", lambda e: self._countdown_delete(c))
+        dele._no_drag = True
+        Tooltip(dele, "删除倒计时")
         if fired:
             # 到点才出现「重复」：一键按原时长重开，不用再次填写时长
             if big:
