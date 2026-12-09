@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 20261217           # 构建号：检查更新用它比大小（每次发新版必须调大）
+APP_BUILD = 20261218           # 构建号：检查更新用它比大小（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -1639,6 +1639,27 @@ def _gh_file(path):
     return base64.b64decode(data["content"])
 
 
+def _urlopen_cert_fallback(req, timeout):
+    """先按系统证书校验；仅证书类错误才降级为不校验重试。
+
+    有些电脑系统证书库不全，或公司网络对 HTTPS 做拦截（自签名证书），
+    默认校验会报 certificate verify failed。只有这类错误才降级，普通网络
+    错误（超时、DNS、404）照常抛出，不会被掩盖。
+    """
+    import urllib.request
+    import ssl
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except Exception as e:
+        msg = str(e).lower()
+        cert_issue = isinstance(e, ssl.SSLError) or any(
+            k in msg for k in ("certificate", "ssl", "verify", "cert"))
+        if not cert_issue:
+            raise
+        ctx = ssl._create_unverified_context()
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+
+
 def _http_get(url, timeout=12):
     import urllib.request
     req = urllib.request.Request(url, headers={"User-Agent": "CNPCIC-Travel-Viewer/%s" % APP_VERSION})
@@ -1650,7 +1671,7 @@ def _http_get(url, timeout=12):
                 req.add_header("Authorization", "Bearer " + token)
         except Exception:
             pass
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen_cert_fallback(req, timeout) as resp:
         return resp.read()
 
 
