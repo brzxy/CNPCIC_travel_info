@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 20261216           # 构建号：检查更新用它比大小（每次发新版必须调大）
+APP_BUILD = 20261217           # 构建号：检查更新用它比大小（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -3021,6 +3021,7 @@ class Pet(tk.Tk, RoundWin):
         self.hidden = set(self.cfg.get("hidden") or [])
         self.abnormal_days = int(self.cfg.get("abnormal_leave_days", ABNORMAL_LEAVE_DAYS_DEFAULT))
         self.today = dt.date.today()
+        self._notes_day = self.today.isoformat()   # 「今日待办」上次渲染的日期，跨天自动重建
         self._day_offset = 0            # 翻页偏移（天）：三卡片整体平移，每次 ±3
         self.detail_win = None
         self.mini = None
@@ -4835,6 +4836,28 @@ class Pet(tk.Tk, RoundWin):
         except Exception:
             pass
 
+    def _refresh_notes_for_new_day(self):
+        """跨天时重建便签/倒计时模块，让「今日待办」按新日期重新过滤。
+
+        「今日待办」列表只在 _rebuild_modules() 里按 _note_due_today() 现算，
+        而跨天的 refresh()->_render() 并不重建便签模块，所以过去列表停在昨天，
+        要手动点页签/刷新才更新。这里比对日期，变了就重建；日期没变直接返回，
+        绝不打断正在进行的便签输入。
+        """
+        td = dt.date.today().isoformat()
+        if td == getattr(self, "_notes_day", None):
+            return
+        self._rebuild_modules()          # 内部已按新日期重新过滤并 _render()
+        self._fit()
+        self._notes_day = td             # 成功后才记下，失败下次 tick 再试
+        # 胶囊的待办数/卡片也按新日期重绘（胶囊每 60s 自己会刷，这里立即跟上）
+        try:
+            mini = getattr(self, "mini", None)
+            if mini and mini.winfo_exists():
+                mini._paint()
+        except Exception:
+            pass
+
     def _relayout_note(self):
         """便签内容变化后重建模块并重新贴合窗口高度（出行速览也会一并重渲染）。"""
         try:
@@ -4895,9 +4918,21 @@ class Pet(tk.Tk, RoundWin):
         self._fit()
 
     def _note_toggle_done(self, note):
-        """勾选/取消完成：完成的便签不再计入胶囊待办，也不再触发到点提醒。"""
-        note["done"] = not bool(note.get("done"))
-        note["fired"] = "" if note["done"] else note.get("fired", "")
+        """勾选/取消完成：完成的便签不再计入胶囊待办，也不再触发到点提醒。
+
+        勾选时把完成日期记入 done_log（YYYY-MM-DD），供「导出已完成任务」
+        按时间段过滤；重复任务每完成一次就多一条，取消完成撤销最近一条。
+        """
+        if not note.get("done"):
+            note.setdefault("done_log", []).append(dt.date.today().isoformat())
+            note["done"] = True
+            note["fired"] = ""
+        else:
+            note["done"] = False
+            log = note.get("done_log") or []
+            # 当天取消＝误勾，撤销这条；跨天取消＝历史保留，供重复任务再次完成累加
+            if log and log[-1] == dt.date.today().isoformat():
+                log.pop()
         self.save_cfg()
         self._relayout_note()
 
@@ -5204,7 +5239,11 @@ class Pet(tk.Tk, RoundWin):
         w.fit_to(None, min_h=px(120), fit_w=True, pad=px(24))
 
     def _countdown_tick(self):
-        """每秒：刷新倒计时数字；到点弹气泡提醒一次。"""
+        """每秒：刷新倒计时数字；到点弹气泡提醒一次；跨天立即重建「今日待办」。"""
+        try:
+            self._refresh_notes_for_new_day()   # 只是一次日期字符串比较，非跨天时零开销
+        except Exception:
+            pass
         try:
             now = time.time()
             changed = False
@@ -5527,7 +5566,12 @@ class Pet(tk.Tk, RoundWin):
         w.fit_to(None, min_h=px(120), fit_w=True, pad=px(24))
 
     def _alarm_tick(self):
-        """每 20 秒扫便签：设了提醒日期/时间、当天没提醒过 -> 胶囊弹气泡。"""
+        """每 20 秒扫便签：设了提醒日期/时间、当天没提醒过 -> 胶囊弹气泡；
+        顺带检测跨天，自动重建「今日待办」列表，不用手动点页签/刷新。"""
+        try:
+            self._refresh_notes_for_new_day()
+        except Exception:
+            pass
         try:
             now = dt.datetime.now()
             hhmm = now.strftime("%H:%M")
@@ -6929,6 +6973,10 @@ class ReminderBubble(tk.Toplevel):
             trans = True
         except Exception:
             pass
+        # 必须挂到实例上：set_win_alpha 靠它决定是否给分层窗口带 LWA_COLORKEY。
+        # 漏掉这行会让 Tk 设好的透明色键被 set_win_alpha 的 LWA_ALPHA 覆盖，
+        # 那圈近黑 MASK 遮罩就露出来变成大黑边。
+        self.trans_ok = trans
         self.bgt = MASK if trans else BG
         self.configure(bg=self.bgt)
         self.M = SHADOW
