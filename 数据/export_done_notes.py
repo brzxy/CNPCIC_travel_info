@@ -196,7 +196,7 @@ def _ask(prompt, default):
 
 def main():
     print("=== 导出已完成的任务 ===")
-    print("时间段格式：20261201-20261205（也认 到 / ~ / 逗号 分隔与中文日期）")
+    print("时间段格式范例：20261201-20261205")
     today = dt.date.today()
     first = today.replace(day=1)
     if len(sys.argv) >= 3:
