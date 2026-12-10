@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121001         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121002         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -2417,27 +2417,13 @@ class ScrollBody(tk.Frame):
         self.sb = sb
 
     def bind_wheel(self, widget=None):
-        """给内部所有控件递归绑滚轮。
+        """兼容旧调用点：滚轮改由 Pet._wheel_global 统一分发。
 
-        Tk 的 bindtags 里没有「父控件」这一环：鼠标停在某一行的文字上时，
-        <MouseWheel> 只会发给那个 Label / Checkbutton，根本传不到 canvas，
-        于是就出现"滚轮没反应"（只有停在空白背景上才滚得动）。
-        所以内容建好后要把每个后代都单独绑一次。
+        以前这里递归给每个后代单独绑 <MouseWheel>，但鼠标停在没绑到的区域
+        （模块标题、卡片间隙、Toplevel 上的空白）就没反应；改成全局分发后，
+        不管鼠标停在哪个控件上，都沿父链找到所属滚动区，从内到外滚。
         """
-        root = self.inner if widget is None else widget
-        # 嵌套 ScrollBody（便签/倒计时各自的列表）由它自己递归绑定，外层跳过，
-        # 否则两个滚动区抢同一个滚轮事件，会出现「滚了外层内层不动」。
-        if widget is not None and isinstance(root, ScrollBody):
-            return
-        try:
-            root.bind("<MouseWheel>", self._wheel)
-        except Exception:
-            pass
-        try:
-            for c in root.winfo_children():
-                self.bind_wheel(c)
-        except Exception:
-            pass
+        return
 
     def measure_content(self):
         """遍历内部控件累加真实高度（含 pack pady）。
@@ -2510,6 +2496,51 @@ class ScrollBody(tk.Frame):
             self.cv.yview_scroll(int(-notches), "units")
         except Exception:
             pass
+
+    @staticmethod
+    def dispatch_wheel(widget, delta):
+        """从鼠标所在的控件往上找滚动区，从内到外滚，返回是否滚动过。
+
+        - 鼠标停在便签/倒计时的小列表里 -> 滚小列表；小列表到底后接着滚整页。
+        - 鼠标停在页面别处 -> 只滚整页。
+        - 不依赖"给每个后代单独 bind"：Tk 的 bindtags 里没有父控件这一环，
+          以前漏绑的区域（模块标题、卡片间隙）现在也能滚。
+        """
+        try:
+            d = delta or 0
+            if not d:
+                return False
+            notches = d / 120.0
+            if -1 < notches < 1:
+                notches = 1.0 if d > 0 else -1.0
+            n = int(-notches) or (-1 if d < 0 else 1)
+            # 只认还在主窗口控件树里的祖先，避免误滚别的 Toplevel/弹窗
+            chain = []
+            w = widget
+            while w is not None:
+                if isinstance(w, ScrollBody) and w not in chain:
+                    chain.append(w)
+                try:
+                    w = w.master
+                except Exception:
+                    break
+            if not chain:
+                return False
+            for sc in chain:
+                cv = sc.cv
+                try:
+                    top, bot = cv.yview()
+                    if n > 0 and bot >= 0.999:      # 已到底，交给外层
+                        continue
+                    if n < 0 and top <= 0.001:      # 已到顶，交给外层
+                        continue
+                    cv.yview_scroll(n, "units")
+                    return True
+                except Exception:
+                    continue
+            return False
+        except Exception:
+            return False
 
 
 class RoundWin(object):
@@ -3120,6 +3151,7 @@ class Pet(tk.Tk, RoundWin):
         "alarm_time": "09:00",         # 闹钟时间 HH:MM
         "alarm_text": "",              # 旧版单条闹钟文字（迁移用）
         "module_order": [],            # 已勾选模块顺序；第一个=大模块，其余=小模块
+        "capsule_on": [],              # 激活到桌面胶囊的模块；空=沿用旧行为（跟随大模块）
         "notes": [],                   # 便签 [{id,text,color}]
         "tasks": [],                   # 旧版待办（保留兼容）
         "countdowns": [],              # 倒计时 [{id,text,end_ts,fired}] end_ts=到期时间戳
@@ -3612,13 +3644,7 @@ class Pet(tk.Tk, RoundWin):
         self._day_dates = {}
         self._rebuild_modules()
 
-        # 整体视口滚轮：递归绑到所有后代，嵌套的便签/倒计时列表由它们自己处理
-        self.body_view.bind_wheel()
-        try:
-            self.body_view.cv.bind("<MouseWheel>", self.body_view._wheel)
-            self.body_view.sb.bind("<MouseWheel>", self.body_view._wheel)
-        except Exception:
-            pass
+        # 滚轮由 _enable_drag_move() 里的全局分发统一处理，不再逐控件绑定
 
         # 正文区右键 -> 原菜单；设置走标题栏「设置」按钮
         self.body.bind("<Button-3>", self._menu)
@@ -3686,6 +3712,15 @@ class Pet(tk.Tk, RoundWin):
         self.bind_all("<B1-Motion>", self._motion, add="+")
         self.bind_all("<ButtonRelease-1>", self._release, add="+")
         self.bind_all("<Motion>", self._hover_cursor, add="+")
+        # 滚轮统一分发：鼠标停在哪个控件上都能滚，先滚所在的小模块，到底再滚整页。
+        self.bind_all("<MouseWheel>", self._wheel_global, add="+")
+
+    def _wheel_global(self, event):
+        try:
+            ScrollBody.dispatch_wheel(getattr(event, "widget", None),
+                                      getattr(event, "delta", 0))
+        except Exception:
+            pass
 
     def _draggable(self, widget):
         # 交互控件（输入框、滑块、下拉、复选等）一律不参与拖窗口，否则滑动字号滑块
@@ -4404,38 +4439,94 @@ class Pet(tk.Tk, RoundWin):
     def _module_on(self, key):
         return key in (self.cfg.get("module_order") or [])
 
+    def _capsule_on(self, key):
+        return key in (self.cfg.get("capsule_on") or [])
+
+    def _module_state(self, key):
+        """功能按钮三态：0=未启用 1=已上主页面 2=已激活桌面胶囊。"""
+        if not self._module_on(key):
+            return 0
+        return 2 if self._capsule_on(key) else 1
+
+    # 三态外观：未启用浅底常规字；上主页面深一点+粗体；激活胶囊实心主题色+白字+粗体。
+    _MODULE_BTN_STYLE = {
+        0: dict(mix=0.88, fg=None, bold=False, tip="单击：加到主页面；再点：激活桌面胶囊"),
+        1: dict(mix=0.72, fg=None, bold=True, tip="已上主页面。单击：激活桌面胶囊；再点：关闭"),
+        2: dict(mix=None,  fg="#FFFFFF", bold=True, tip="已上主页面+桌面胶囊。单击：关闭（一并移出主页面）"),
+    }
+
     def show_more(self):
-        """标题栏「功能」-> 四项同款整行按钮；已启用项文字加粗。"""
+        """标题栏「功能」-> 四项同款整行按钮；三态用底色/字色/粗体区分，悬浮提示说明下一步。"""
         if self._popup and self._popup.winfo_exists():
             try:
                 self._popup.destroy()
             except Exception:
                 pass
-        w = Popup(self, "功能", px(212), px(200))
+        w = Popup(self, "功能", px(212), px(224))
         self._popup = w
         b = w.body
         pad = px(14)
 
-        def row(label, checked=False, command=None):
+        def row(label, state=0, command=None):
             r = tk.Frame(b, bg=BG)
             r.pack(fill="x", padx=pad, pady=(px(6), 0))
-            FlatButton(r, label, command=command, width=px(180), height=px(30),
-                       bg=_mix(ACCENT_C, BG, 0.86 if not checked else 0.72),
-                       hover=_mix(ACCENT_C, BG, 0.6), fg=ACCENT_C,
-                       radius=px(9), surface=BG,
-                       font=_font(FS["head"], "bold" if checked else "normal")).pack(side="left")
+            st = self._MODULE_BTN_STYLE[state]
+            bg = ACCENT_C if st["mix"] is None else _mix(ACCENT_C, BG, st["mix"])
+            hover = ACCENT_D if st["mix"] is None else _mix(ACCENT_C, BG, 0.58)
+            fg = st["fg"] or ACCENT_C
+            btn = FlatButton(r, label, command=command, width=px(180), height=px(30),
+                             bg=bg, hover=hover, fg=fg, radius=px(9), surface=BG,
+                             font=_font(FS["head"], "bold" if st["bold"] else "normal"))
+            btn.pack(side="left")
+            Tooltip(btn, "%s\n%s" % (label, st["tip"]))
 
         row("管理久离人员", command=self._more_cleanup)
-        row("出行速览", self._module_on("travel"), lambda: self._toggle_module("travel"))
-        row("便签", self._module_on("memo"), lambda: self._toggle_module("memo"))
-        row("倒计时", self._module_on("alarm"), lambda: self._toggle_module("alarm"))
+        for key in ("travel", "memo", "alarm"):
+            row(self.MODULE_NAMES[key], self._module_state(key),
+                lambda k=key: self._cycle_module(k))
         b.update_idletasks()
         w.fit_to(b.winfo_reqheight(), min_h=px(120))
 
+    def _cycle_module(self, key):
+        """三态循环：未启用 -> 上主页面 -> 激活桌面胶囊 -> 关闭（两处一起撤）。"""
+        order = [k for k in (self.cfg.get("module_order") or []) if k in self.MODULE_NAMES]
+        on = [k for k in (self.cfg.get("capsule_on") or []) if k in self.MODULE_NAMES]
+        state = self._module_state(key)
+        if state == 0:
+            if key not in order:
+                order.append(key)          # 先勾选的排前面 => 大模块
+        elif state == 1:
+            if key not in on:
+                on.append(key)             # 保留在主页面，同时上桌面胶囊
+        else:
+            if key in order:
+                order.remove(key)          # 关闭：模块与胶囊一起撤
+            if key in on:
+                on.remove(key)
+        self.cfg["module_order"] = order
+        self.cfg["capsule_on"] = on
+        self.save_cfg()
+        self._rebuild_modules()
+        self._render()
+        self._fit()
+        # 胶囊栏数变了：重建已最小化的胶囊，让它按新的排列显示
+        try:
+            mini = getattr(self, "mini", None)
+            if mini and mini.winfo_exists():
+                self.cfg["mini_x"], self.cfg["mini_y"] = mini.winfo_x(), mini.winfo_y()
+                mini.destroy()
+                self.mini = MiniBar(self, home=(self.cfg["mini_x"], self.cfg["mini_y"]))
+        except Exception:
+            pass
+        self.show_more()               # 重开菜单刷新三态外观
+
     def _toggle_module(self, key):
+        """兼容旧调用：保留旧的两态切换语义（未启用<->上主页面）。"""
         order = [k for k in (self.cfg.get("module_order") or []) if k in self.MODULE_NAMES]
         if key in order:
             order.remove(key)          # 取消勾选：模块与数据源一起恢复原样
+            on = [k for k in (self.cfg.get("capsule_on") or []) if k != key]
+            self.cfg["capsule_on"] = on
         else:
             order.append(key)          # 先勾选的排前面 => 大模块
         self.cfg["module_order"] = order
@@ -4443,7 +4534,7 @@ class Pet(tk.Tk, RoundWin):
         self._rebuild_modules()
         self._render()
         self._fit()
-        self.show_more()               # 重开菜单刷新勾选/粗体
+        self.show_more()
 
     def _more_cleanup(self):
         try:
@@ -4488,15 +4579,7 @@ class Pet(tk.Tk, RoundWin):
             self._render()
         except Exception:
             pass
-        # 模块换过一批控件，整体视口要重新绑滚轮；滚动域交给随后 _fit() 刷新
-        view = getattr(self, "body_view", None)
-        if view is not None:
-            view.bind_wheel()
-            try:
-                view.cv.bind("<MouseWheel>", view._wheel)
-                view.sb.bind("<MouseWheel>", view._wheel)
-            except Exception:
-                pass
+        # 模块换过一批控件：滚动域交给随后 _fit() 刷新；滚轮走全局分发，无需重绑
 
     def _make_module_header(self, parent, key, big):
         r = tk.Frame(parent, bg=BG, height=px(20))
@@ -4656,11 +4739,6 @@ class Pet(tk.Tk, RoundWin):
         for n in shown:
             self._render_note(sc.inner, n, big)
         sc.bind_wheel()
-        try:
-            sc.cv.bind("<MouseWheel>", sc._wheel)
-            sc.sb.bind("<MouseWheel>", sc._wheel)
-        except Exception:
-            pass
         sc.update_idletasks()
         content = sc.measure_content()
         # 小模块视口给到能看 3~4 张的高度，配合醒目的滚动条，能看出"模块自己能滚"；
@@ -4911,10 +4989,10 @@ class Pet(tk.Tk, RoundWin):
         self.save_cfg()
 
     def _refresh_note_capsule(self):
-        """便签内容改完后刷新胶囊待办数（只有便签是大模块时胶囊才显示它）。"""
+        """便签内容改完后刷新胶囊待办数（便签在胶囊里显示时刷新）。"""
         try:
             mini = getattr(self, "mini", None)
-            if mini and mini.winfo_exists() and mini._style() == "memo":
+            if mini and mini.winfo_exists() and "memo" in mini._capsule_keys():
                 mini._paint()
         except Exception:
             pass
@@ -5111,11 +5189,6 @@ class Pet(tk.Tk, RoundWin):
         for c in cds:
             self._render_countdown(sc.inner, c, big)
         sc.bind_wheel()
-        try:
-            sc.cv.bind("<MouseWheel>", sc._wheel)
-            sc.sb.bind("<MouseWheel>", sc._wheel)
-        except Exception:
-            pass
         sc.update_idletasks()
         content = sc.measure_content()
         cap = (px(250) if big else px(150)) + self._list_extra()
@@ -5356,7 +5429,7 @@ class Pet(tk.Tk, RoundWin):
                         tm.config(text="已完成" if fired else self._fmt_left(self._countdown_left(c)),
                                   fg=RED if fired else ACCENT_C)
                         break
-            if self.mini and self.mini.winfo_exists() and self.mini._style() == "alarm":
+            if self.mini and self.mini.winfo_exists() and "alarm" in self.mini._capsule_keys():
                 self.mini._paint()
         except Exception:
             pass
@@ -6480,12 +6553,6 @@ class Pet(tk.Tk, RoundWin):
         group("到达", arr, GREEN)
         group("休假", dep, ORANGE)
         sc.bind_wheel()
-        # 空白处和滚动条也要能滚，否则鼠标停在行间隙或滚动条上时滚轮没反应
-        try:
-            sc.cv.bind("<MouseWheel>", sc._wheel)
-            sc.sb.bind("<MouseWheel>", sc._wheel)
-        except Exception:
-            pass
         w.update_idletasks()
         # inner 是 Canvas 的 window item，直接 winfo_reqheight() 经常偏小（Canvas 还没把
         # window item 高度同步过来），人多时尤其明显，导致窗口被截断。改为遍历每个子控件
@@ -6786,11 +6853,15 @@ class MiniBar(tk.Toplevel):
     """最小化后的悬浮小胶囊：今天到/休人数，点一下恢复。
     苹果风：圆角白面板 + 柔和投影；拖动时边框出现「液态流动」高亮（仅拖动那几秒跑，松手即停）。"""
 
-    W, H = px(126) + 2 * SHADOW, px(52) + 2 * SHADOW   # 含投影边距，白面板实际约 126×52
+    H = px(52) + 2 * SHADOW   # 含投影边距；宽度按胶囊栏数动态计算
 
     def __init__(self, pet, home=None):
         tk.Toplevel.__init__(self, pet)
         self.pet = pet
+        # 胶囊要显示的模块，按页面排版顺序（module_order）从左到右；
+        # capsule_on 为空时沿用旧行为：只显示排在第一位的大模块。
+        self.keys = self._capsule_keys()
+        self.W = px(126) * len(self.keys) + 2 * SHADOW
         self.overrideredirect(True)
         self.attributes("-topmost", True)
         trans = False
@@ -6836,7 +6907,7 @@ class MiniBar(tk.Toplevel):
     def _sec_tick(self):
         """倒计时作为大模块时每秒重绘胶囊，让秒数真的在跳。"""
         try:
-            if self._style() == "alarm":
+            if "alarm" in self._capsule_keys():
                 self._paint()
         except Exception:
             pass
@@ -6855,8 +6926,9 @@ class MiniBar(tk.Toplevel):
         except Exception:
             pass
         self.cv.delete("all")
-        kind = self._style()
-        panel = self._panel_color(kind)
+        keys = self._capsule_keys()
+        # 单栏沿用旧外观（便签栏用便签颜色）；多栏统一白底，栏间用细分隔线
+        panel = self._panel_color(keys[0]) if len(keys) == 1 else BG
         self.cv.create_polygon(round_polygon(M, M, w - M, h - M, r),
                                fill=panel, outline="", smooth=1)
         # 拖动时：主题色边框「液态流动」（dash 相位随时间移动）；平时无边框
@@ -6864,20 +6936,36 @@ class MiniBar(tk.Toplevel):
             pts = round_polygon(M + 2, M + 2, w - M - 2, h - M - 2, r - 2)
             self.cv.create_line(*pts, *pts[:2], smooth=True, fill=ACCENT_C,
                                width=px(2), dash=(px(14), px(9)), dashoffset=self._flow)
-        # 胶囊样式跟着排在第一位的大模块走
-        if kind == "memo":
-            self._paint_memo(M, w, h)
-        elif kind == "alarm":
-            self._paint_alarm(M, w, h)
-        else:
-            self._paint_travel(M, w, h)
+        n = len(keys)
+        col_w = px(126)
+        for i, kind in enumerate(keys):
+            x0 = M + i * col_w
+            x1 = x0 + col_w
+            if i:   # 栏间分隔线
+                self.cv.create_line(x0, M + px(9), x0, h - M - px(9),
+                                    fill=_mix(BG, SUB, 0.55), width=1)
+            # 多栏时便签栏保持白色（与其余栏一致）；单栏时才用便签颜色铺底
+            if kind == "memo":
+                self._paint_memo(x0, x1, h)
+            elif kind == "alarm":
+                self._paint_alarm(x0, x1, h)
+            else:
+                self._paint_travel(x0, x1, h)
         set_win_alpha(self, 1.0, alpha_level(self.pet))   # 防止颜色键被 Tk 覆盖后四角发黑
 
-    def _style(self):
-        """胶囊跟随的大模块 = 勾选顺序第一位；没勾时退回出行速览。"""
+    def _capsule_keys(self):
+        """胶囊要显示的模块：按主页面排版顺序取 capsule_on 里激活的项；
+        capsule_on 为空时沿用旧行为——只显示排第一位的大模块。"""
         order = [k for k in (self.pet.cfg.get("module_order") or [])
                  if k in self.pet.MODULE_NAMES]
-        return order[0] if order else "travel"
+        on = [k for k in (self.pet.cfg.get("capsule_on") or [])
+              if k in self.pet.MODULE_NAMES]
+        keys = [k for k in order if k in on]
+        return keys or (order[:1] if order else ["travel"])
+
+    def _style(self):
+        """兼容旧调用：胶囊的首个模块样式。"""
+        return self._capsule_keys()[0]
 
     def _panel_color(self, kind):
         if kind == "memo":
@@ -6885,10 +6973,10 @@ class MiniBar(tk.Toplevel):
             return (notes[0].get("color") if notes else None) or self.pet.NOTE_COLORS[0]
         return BG
 
-    def _paint_travel(self, M, w, h):
+    def _paint_travel(self, x0, x1, h):
         d = self.pet.today
         dep, arr = self.pet.data.events_on(d)
-        cx = w // 2
+        cx = (x0 + x1) // 2
         self.cv.create_text(cx, px(14), text=fmt_date_cn(d),
                             fill=SUB, font=_font(FS["small"]))
         self.cv.create_text(cx - px(28), px(34), text="到%d" % len(arr),
@@ -6896,14 +6984,15 @@ class MiniBar(tk.Toplevel):
         self.cv.create_text(cx + px(26), px(34), text="休%d" % len(dep),
                             fill=ORANGE, font=_font(FS["head"], "bold"))
 
-    def _paint_memo(self, M, w, h):
+    def _paint_memo(self, x0, x1, h):
         """便签胶囊：第一行「今日待办」，第二行「待办文字等N项」，放不下就「N项」。"""
         today = dt.date.today().strftime("%Y-%m-%d")
         notes = self.pet.cfg.get("notes") or []
         due = [n for n in notes
                if self.pet._note_due_today(n, today)
                or self.pet._note_overdue(n, today)]
-        self.cv.create_text(w // 2, px(14), text="今日待办",
+        cx = (x0 + x1) // 2
+        self.cv.create_text(cx, px(14), text="今日待办",
                             fill=SUB, font=_font(FS["small"]))
         n = len(due)
         if n == 0:
@@ -6911,33 +7000,34 @@ class MiniBar(tk.Toplevel):
         else:
             fsz = _font(FS["head"], "bold")
             f = tkfont.Font(family=fsz[0], size=fsz[1], weight=fsz[2])
-            avail = w - 2 * M - px(10)
+            avail = x1 - x0 - px(10)
             first = " ".join(str((due[0].get("text") or "")).split())
             cand = "%s等%d项" % (first, n)
             # 放不下就只写项数，不做省略号截断——截断后的文字反而看不懂
             sub = cand if f.measure(cand) <= avail else ("%d项" % n)
             color = ACCENT_C
-        self.cv.create_text(w // 2, px(34), text=sub,
+        self.cv.create_text(cx, px(34), text=sub,
                             fill=color, font=_font(FS["head"], "bold"))
 
-    def _paint_alarm(self, M, w, h):
+    def _paint_alarm(self, x0, x1, h):
         """倒计时胶囊：最快到点那条的内容 + 秒数一秒一秒减。"""
         cds = [c for c in (self.pet.cfg.get("countdowns") or []) if not c.get("fired")]
         cds = [c for c in cds if self.pet._countdown_left(c) > 0]
         cds.sort(key=lambda c: self.pet._countdown_left(c))
+        cx = (x0 + x1) // 2
         if cds:
             nxt = cds[0]
             left = self.pet._countdown_left(nxt)
             line = " ".join(str(nxt.get("text") or "").split())[:10] or "倒计时"
-            self.cv.create_text(w // 2, px(14), text=line,
+            self.cv.create_text(cx, px(14), text=line,
                                 fill=TEXT, font=_font(FS["small"]))
-            self.cv.create_text(w // 2, px(36),
+            self.cv.create_text(cx, px(36),
                                 text=self.pet._fmt_left(left),
                                 fill=ACCENT_C, font=_font(FS["head"], "bold"))
         else:
-            self.cv.create_text(w // 2, px(14), text="倒计时",
+            self.cv.create_text(cx, px(14), text="倒计时",
                                 fill=SUB, font=_font(FS["small"]))
-            self.cv.create_text(w // 2, px(36), text="点开新建",
+            self.cv.create_text(cx, px(36), text="点开新建",
                                 fill=SUB, font=_font(FS["small"]))
 
     def notify(self, msg, kind="alarm"):
