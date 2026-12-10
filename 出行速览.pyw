@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121008         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121009         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -2400,19 +2400,17 @@ class ScrollBody(tk.Frame):
         self._pad_bottom = 0      # 滚动域底部额外留白：整体页面用它补偿 BOTTOM_PAD，
                                   # 所有刷新 scrollregion 的地方都必须带上，否则滚轮
                                   # 每次滚动都会把它冲掉，最后一张便签又够不着。
-        self._bar_w = px(10)      # 滚动条加宽：默认 8px 灰条太细，看不出这里能滚
-        iw = width if overlay else width - self._bar_w
+        # 不显示滚动条：滚动仍由全局滚轮分发 / 拖动 / 触屏驱动，滚动条只是视觉
+        # 指示，留着没用还占地方。_bar_w 置 0 让内容占满全宽；保留属性与
+        # _overlay 语义，兼容按它算宽度/滚动域的旧代码。
+        self._bar_w = 0
+        iw = width
         cv = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
         cv.place(x=0, y=0, width=iw, height=height)
-        # 中灰蓝滑块 + 白色槽，白底上一眼能看出可滚动；主题色变化不影响它（中性色）
-        sb = tk.Scrollbar(self, orient="vertical", command=cv.yview, width=self._bar_w,
-                          troughcolor=bg, bg="#AEB9C5", activebackground=SUB,
-                          bd=0, highlightthickness=0, relief="flat")
-        sb.place(x=width - self._bar_w, y=0, width=self._bar_w, height=height)
         inner = tk.Frame(cv, bg=bg)
         # inner 必须撑满可视宽度：否则里面的行按内容收缩，长名字会被截断
         self._win_item = cv.create_window(0, 0, anchor="nw", window=inner, width=iw)
-        cv.configure(yscrollcommand=sb.set)
+        cv.configure(yscrollcommand=lambda *a: None)   # 无滚动条，空回调占位
         # 每"格"滚一行的高度，滚轮才跟手（默认 1 像素/格，滚起来像没动）
         cv.configure(yscrollincrement=px(24))
         def _on_inner_cfg(_e=None):
@@ -2429,7 +2427,6 @@ class ScrollBody(tk.Frame):
         inner.bind("<Configure>", _on_inner_cfg)
         self.inner = inner
         self.cv = cv
-        self.sb = sb
 
     def bind_wheel(self, widget=None):
         """兼容旧调用点：滚轮改由 Pet._wheel_global 统一分发。
@@ -2473,22 +2470,17 @@ class ScrollBody(tk.Frame):
         return h
 
     def set_width(self, w):
-        """窗口宽度变化后同步视口宽度（覆盖式滚动条不占内容宽度）。"""
+        """窗口宽度变化后同步视口宽度（无滚动条，内容占满全宽）。"""
         self._sw = w
-        bw = self._bar_w
-        iw = w if self._overlay else w - bw
+        iw = w
         self.cv.place(x=0, y=0, width=iw, height=self.cv.winfo_height())
-        self.sb.place(x=w - bw, y=0, width=bw, height=self.sb.winfo_height())
         self.cv.itemconfig(self._win_item, width=iw)
 
     def set_height(self, h):
         """内容变多/变少后重新设定可视高度。"""
-        w = self._sw
-        bw = self._bar_w
-        iw = w if self._overlay else w - bw
+        iw = self._sw
         self.config(height=h)
         self.cv.place(x=0, y=0, width=iw, height=h)
-        self.sb.place(x=w - bw, y=0, width=bw, height=h)
         # Canvas 里的 window item（inner）大小更新有延迟，<Configure> 事件里取 bbox
         # 经常还是旧的值，导致 scrollregion 偏小、滚动条出不来。这里强制先完成布局、
         # 再用 bbox("all") 把滚动域撑到真实内容高度。
