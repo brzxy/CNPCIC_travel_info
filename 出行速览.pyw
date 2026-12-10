@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121009         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121010         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -4714,6 +4714,7 @@ class Pet(tk.Tk, RoundWin):
 
     # ------------------------------------------------ 大/小模块：出行速览
     def _build_travel_module(self, parent, big):
+        self._travel_big = big   # 大模块显示 3 天、翻页 ±3；小模块只有 1 天、翻页 ±1
         df = tk.Frame(parent, bg=BG)
         df.pack(fill="x")
         self.days_frame = df
@@ -5915,13 +5916,14 @@ class Pet(tk.Tk, RoundWin):
         w.after(20000, lambda: w.destroy() if w.winfo_exists() else None)
 
     def _page(self, direction):
-        """上下翻页：每次整块平移 3 天（看过去 / 未来的出行）。带自上而下依次翻牌动画。"""
-
-
+        """上下翻页：大模块一次平移 3 天（三张卡整块翻），小模块只有一张卡、逐日翻 1 天。带自上而下依次翻牌动画。"""
         if getattr(self, "_paging", False):
             return
         self._paging = True
-        self._day_offset = getattr(self, "_day_offset", 0) + direction * 3
+        # 小模块只有一张卡：翻 3 天等于跳着看（今天→3天后），体验像翻页失灵；
+        # 改成一次 1 天，逐日看过去/未来。大模块三张卡仍整块翻 3 天。
+        step = 1 if not getattr(self, "_travel_big", True) else 3
+        self._day_offset = getattr(self, "_day_offset", 0) + direction * step
         self._flip_cards()          # 翻牌过程中逐张把内容换成新日期
         self.after(430, lambda: setattr(self, "_paging", False))   # 覆盖整段翻转（260+70×2）
 
