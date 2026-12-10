@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 20261218           # 构建号：检查更新用它比大小（每次发新版必须调大）
+APP_BUILD = 20261219           # 构建号：检查更新用它比大小（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -4569,11 +4569,12 @@ class Pet(tk.Tk, RoundWin):
         if getattr(self, "note_view", "today") == "all":
             shown = notes
         else:
-            # 空白便签也要留在今日视图，否则刚点「新建便签」就没地方写字
+            # 空白便签也要留在今日视图，否则刚点「新建便签」就没地方写字。
+            # 已完成的不再占今日待办；未完成但已过期的照常留下，渲染时标红提醒。
             shown = [n for n in notes
                      if not str(n.get("text") or "").strip()
-                     or n.get("done")
-                     or self._note_due_today(n)]
+                     or self._note_due_today(n)
+                     or self._note_overdue(n)]
         cnt_w = px(34)
         tk.Label(head, text="%d 张" % len(shown), bg=BG, fg=SUB,
                  font=_font(FS["small"]), anchor="e").place(
@@ -4775,8 +4776,10 @@ class Pet(tk.Tk, RoundWin):
         if has_text:
             state["chk"] = make_chk(ico, text_y + max(0, (text_h - ico) // 2))
         txt_x = px(8) + ico + gap if has_text else px(8)
+        overdue = self._note_overdue(note)
+        fg = SUB if done else ("#D32F2F" if overdue else "#4A3B12")  # 逾期未完成→红字提醒
         txt = tk.Text(card, bd=0, highlightthickness=0, bg=color,
-                      fg=SUB if done else "#4A3B12",
+                      fg=fg,
                       font=self._note_font(done, big), wrap="char", relief="flat")
         txt.place(x=txt_x, y=text_y, width=txt_w, height=text_h)
         txt.insert("1.0", note.get("text") or "")
@@ -5444,6 +5447,35 @@ class Pet(tk.Tk, RoundWin):
             y = today.year - anchor.year
             return (y >= 0 and y % n == 0 and
                     (today.month, today.day) == (anchor.month, anchor.day))
+        return True
+
+    def _note_overdue(self, note, today=None):
+        """便签是否逾期：有日期、未完成、日期已过且今天不再到期。
+
+        逾期的未完成便签继续留在「今日待办」并用红字提醒，避免跨天后昨天
+        没做完的事凭空消失；一旦勾选完成就从今日待办移除（「全部便签」仍可见）。
+        重复任务在到期当天算正常待办，不标红。
+        """
+        today = today or dt.date.today()
+        if isinstance(today, str):
+            try:
+                today = dt.datetime.strptime(today, "%Y-%m-%d").date()
+            except Exception:
+                today = dt.date.today()
+        if not str(note.get("text") or "").strip() or note.get("done"):
+            return False
+        ds = str(note.get("date") or "")
+        if not ds:
+            return False
+        try:
+            anchor = dt.datetime.strptime(ds, "%Y-%m-%d").date()
+        except Exception:
+            return False
+        if anchor >= today:
+            return False
+        # 今天到期（含重复周期命中）算正常待办，不标红
+        if self._note_due_today(note, today):
+            return False
         return True
 
     def _edit_note_repeat(self, note):
@@ -6809,7 +6841,9 @@ class MiniBar(tk.Toplevel):
         """便签胶囊：第一行「今日待办」，第二行「待办文字等N项」，放不下就「N项」。"""
         today = dt.date.today().strftime("%Y-%m-%d")
         notes = self.pet.cfg.get("notes") or []
-        due = [n for n in notes if self.pet._note_due_today(n, today)]
+        due = [n for n in notes
+               if self.pet._note_due_today(n, today)
+               or self.pet._note_overdue(n, today)]
         self.cv.create_text(w // 2, px(14), text="今日待办",
                             fill=SUB, font=_font(FS["small"]))
         n = len(due)
