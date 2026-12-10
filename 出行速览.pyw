@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121007         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121008         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -3595,14 +3595,21 @@ class Pet(tk.Tk, RoundWin):
         if view is not None:
             view_w = self.W - 2 * self.M
             view.set_width(view_w)
-            view.set_height(max(px(30), body_h))
+            # 视口高度 = body 高度 − view 在 body 里的真实 y 偏移（搜索框等固定
+            # 控件占的高度）。之前直接用整个 body_h，canvas 底部会溢出 body、
+            # 画到窗口外，滚到底时"视口底"在窗口外，最后一张便签落进看不见的
+            # 区域。用 winfo_y() 取真实偏移，canvas 底正好贴住 body 底。
+            try:
+                occupied = view.winfo_y()
+            except Exception:
+                occupied = 0
+            view.set_height(max(px(30), body_h - occupied))
             self.update_idletasks()
-            # 底部留白 BOTTOM_PAD 被从视口高度里扣掉了，滚动域必须把它加回来：
-            # 否则内容看着"刚好装下"(yview 已=1.0)，最后一张便签的下半截却落在
-            # 被扣掉的那段留白里，滚到底也够不着——表现就是"滚到底还差一点/切半张"。
-            view._pad_bottom = BOTTOM_PAD
+            # 视口已对齐 body 底、不再溢出，滚动域用真实内容高度即可：滚到底
+            # 最后一张正好贴住窗口内可见边缘——既不会切，也不多留空余。
+            view._pad_bottom = 0
             view.cv.configure(scrollregion=(0, 0, view_w - view._bar_w,
-                                            view.measure_content() + BOTTOM_PAD))
+                                            view.measure_content()))
             # 恢复滚动位置：按「重建前的像素偏移」还原，而不是按比例——便签勾选
             # 完成后条目移出今日待办、内容变短，按比例会被稀释、视野漂走。
             # 内容够不着滚动时跳过，避免把比例夹到 1 反而跳到底。
