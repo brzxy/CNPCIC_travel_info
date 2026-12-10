@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 20261219           # 构建号：检查更新用它比大小（每次发新版必须调大）
+APP_BUILD = 20261220           # 构建号：检查更新用它比大小（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -2384,16 +2384,18 @@ class Tooltip(object):
 class ScrollBody(tk.Frame):
     """固定高度、内部可滚动的区域。"""
 
-    def __init__(self, master, width, height, bg=BG):
+    def __init__(self, master, width, height, bg=BG, overlay=False):
         tk.Frame.__init__(self, master, width=width, height=height, bg=bg)
         self._sw = width          # 注意：不能叫 _w，那会覆盖 tkinter 的控件路径属性
+        self._overlay = overlay   # 覆盖式滚动条：浮在右侧留白上，不挤占内容宽度
+        iw = width if overlay else width - px(8)
         cv = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
-        cv.place(x=0, y=0, width=width - px(8), height=height)
+        cv.place(x=0, y=0, width=iw, height=height)
         sb = tk.Scrollbar(self, orient="vertical", command=cv.yview, width=px(8))
         sb.place(x=width - px(8), y=0, width=px(8), height=height)
         inner = tk.Frame(cv, bg=bg)
         # inner 必须撑满可视宽度：否则里面的行按内容收缩，长名字会被截断
-        cv.create_window(0, 0, anchor="nw", window=inner, width=width - px(8))
+        self._win_item = cv.create_window(0, 0, anchor="nw", window=inner, width=iw)
         cv.configure(yscrollcommand=sb.set)
         # 每"格"滚一行的高度，滚轮才跟手（默认 1 像素/格，滚起来像没动）
         cv.configure(yscrollincrement=px(24))
@@ -2419,6 +2421,10 @@ class ScrollBody(tk.Frame):
         所以内容建好后要把每个后代都单独绑一次。
         """
         root = self.inner if widget is None else widget
+        # 嵌套 ScrollBody（便签/倒计时各自的列表）由它自己递归绑定，外层跳过，
+        # 否则两个滚动区抢同一个滚轮事件，会出现「滚了外层内层不动」。
+        if widget is not None and isinstance(root, ScrollBody):
+            return
         try:
             root.bind("<MouseWheel>", self._wheel)
         except Exception:
@@ -2461,11 +2467,20 @@ class ScrollBody(tk.Frame):
                 h = 0
         return h
 
+    def set_width(self, w):
+        """窗口宽度变化后同步视口宽度（覆盖式滚动条不占内容宽度）。"""
+        self._sw = w
+        iw = w if self._overlay else w - px(8)
+        self.cv.place(x=0, y=0, width=iw, height=self.cv.winfo_height())
+        self.sb.place(x=w - px(8), y=0, width=px(8), height=self.sb.winfo_height())
+        self.cv.itemconfig(self._win_item, width=iw)
+
     def set_height(self, h):
         """内容变多/变少后重新设定可视高度。"""
         w = self._sw
+        iw = w if self._overlay else w - px(8)
         self.config(height=h)
-        self.cv.place(x=0, y=0, width=w - px(8), height=h)
+        self.cv.place(x=0, y=0, width=iw, height=h)
         self.sb.place(x=w - px(8), y=0, width=px(8), height=h)
         # Canvas 里的 window item（inner）大小更新有延迟，<Configure> 事件里取 bbox
         # 经常还是旧的值，导致 scrollregion 偏小、滚动条出不来。这里强制先完成布局、
@@ -3454,6 +3469,12 @@ class Pet(tk.Tk, RoundWin):
         并确保窗口始终完整落在屏幕内——之前「点刷新窗口不见了」多数是
         高度撑大后底部超出屏幕造成的。位置用记录的意图坐标，避免未映射时 winfo_x()=0。"""
         self.update_idletasks()
+        # 先把整体滚动视口展开到内容真实高度，need 才能反映全部模块；
+        # 否则视口固定高会让 need 偏小，窗口自动缩得过矮。
+        view = getattr(self, "body_view", None)
+        if view is not None:
+            view.set_height(max(px(20), view.measure_content()))
+            self.update_idletasks()
         need = self.body.winfo_reqheight() + px(HEAD_H) + 2 * SHADOW + BOTTOM_PAD
         # 用户拖过下边缘后，记住的高度优先；但不小于内容所需，避免内容被挤没
         user_h = getattr(self, "_user_h", None)
@@ -3477,8 +3498,17 @@ class Pet(tk.Tk, RoundWin):
         prev = getattr(self, "H", None)
         self.H = h
         top = px(HEAD_H) - 1
+        body_h = h - top - 2 * self.M - BOTTOM_PAD
         self.body.place(x=self.M, y=top + self.M, width=self.W - 2 * self.M,
-                        height=h - top - 2 * self.M - BOTTOM_PAD)
+                        height=body_h)
+        # 视口填满 body 可用高度：内容超出时出现滚动条，模块区不再被裁。
+        if view is not None:
+            view_w = self.W - 2 * self.M
+            view.set_width(view_w)
+            view.set_height(max(px(30), body_h))
+            self.update_idletasks()
+            view.cv.configure(scrollregion=(0, 0, view_w - px(8),
+                                            view.measure_content()))
         self._layout_search()            # 宽度变化后查询按钮重新贴右
         if prev != h:                    # 高度没变就不重画，滚动/输入时更顺
             self._paint()
@@ -3564,13 +3594,25 @@ class Pet(tk.Tk, RoundWin):
         self.result_box.pack(fill="x", padx=pad, pady=(px(4), 0))
         self._hint_pack["before"] = self.result_box
 
-        # 模块化主区：内容由 _rebuild_modules 按勾选顺序生成（第一个大模块，其余小模块）
-        self.modules_frame = tk.Frame(b, bg=BG)
+        # 模块化主区：外面套一层整体滚动视口。窗口被拖小、所有模块叠加超出
+        # 可见高度时，整块内容能滚（便签/倒计时/出行速览通用），不再裁掉下面
+        # 的模块。滚动条覆盖在右侧留白上，不挤占卡片宽度。
+        self.body_view = ScrollBody(b, self.W, px(20), BG, overlay=True)
+        self.body_view.pack(fill="x")
+        self.modules_frame = tk.Frame(self.body_view.inner, bg=BG)
         self.modules_frame.pack(fill="x", padx=pad, pady=(px(6), 0))
         self.mod_tail = tk.Frame(self.modules_frame, bg=BG, height=1)
         self.mod_tail.pack(fill="x")
         self._day_dates = {}
         self._rebuild_modules()
+
+        # 整体视口滚轮：递归绑到所有后代，嵌套的便签/倒计时列表由它们自己处理
+        self.body_view.bind_wheel()
+        try:
+            self.body_view.cv.bind("<MouseWheel>", self.body_view._wheel)
+            self.body_view.sb.bind("<MouseWheel>", self.body_view._wheel)
+        except Exception:
+            pass
 
         # 正文区右键 -> 原菜单；设置走标题栏「设置」按钮
         self.body.bind("<Button-3>", self._menu)
@@ -4440,6 +4482,15 @@ class Pet(tk.Tk, RoundWin):
             self._render()
         except Exception:
             pass
+        # 模块换过一批控件，整体视口要重新绑滚轮；滚动域交给随后 _fit() 刷新
+        view = getattr(self, "body_view", None)
+        if view is not None:
+            view.bind_wheel()
+            try:
+                view.cv.bind("<MouseWheel>", view._wheel)
+                view.sb.bind("<MouseWheel>", view._wheel)
+            except Exception:
+                pass
 
     def _make_module_header(self, parent, key, big):
         r = tk.Frame(parent, bg=BG, height=px(20))
