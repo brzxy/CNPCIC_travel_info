@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121004         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121005         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -1875,10 +1875,10 @@ def round_window(hwnd, w, h, r):
     c_void_p，否则默认按 c_int 截断成 32 位，SetWindowRgn 拿到的句柄非法、静默失败，
     圆角区域永远设不上（之前就是这个问题）。
 
-    高 DPI 适配：本进程已声明 DPI 感知，tk 的 geometry 坐标就是物理像素，w/h 直接
-    可用。但用 GetWindowRect 读实际物理尺寸更稳妥——多显示器不同缩放、缩放中途
-    重绘时，传入的 w/h 可能与窗口真实尺寸差一两个像素，圆角区域对不上就在四角
-    露出像素残影。半径 r 按物理宽度/传入宽度的比例换算，跟随真实缩放。"""
+    尺寸说明：本进程已声明 DPI 感知，tk 的 geometry 坐标就是物理像素，px() 已按
+    缩放换算好，w/h/r 直接可用，不要再读 GetWindowRect 二次换算——窗口一旦被
+    SetWindowRgn 裁成圆角，GetWindowRect 的返回值会跟着变，反复重绘时半径算错、
+    CreateRoundRectRgn 返回空区域，整窗被裁没变成一团黑（build 1004 的教训）。"""
     if not ctypes or not hwnd:
         return
     try:
@@ -1888,19 +1888,10 @@ def round_window(hwnd, w, h, r):
         gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
         u32.SetWindowRgn.argtypes = [wt.HWND, ctypes.c_void_p, ctypes.c_int]
         u32.SetWindowRgn.restype = ctypes.c_int
-
-        class _RECT(ctypes.Structure):
-            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
-                        ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
-        rc = _RECT()
         pw, ph = int(w), int(h)
         pr = int(r)
-        if u32.GetWindowRect(wt.HWND(hwnd), ctypes.byref(rc)):
-            rw, rh = int(rc.right - rc.left), int(rc.bottom - rc.top)
-            if rw > 0 and rh > 0:
-                # 窗口实际物理尺寸；半径按比例缩放（overrideredirect 无边框，rw≈w）
-                pw, ph = rw, rh
-                pr = int(round(r * (rw / float(w or 1))))
+        # 半径不得超过短边一半，否则 Windows 返回空区域把整个窗口裁没
+        pr = max(0, min(pr, min(pw, ph) // 2))
         rgn = gdi32.CreateRoundRectRgn(0, 0, pw, ph, pr * 2, pr * 2)
         u32.SetWindowRgn(wt.HWND(hwnd), rgn, True)
     except Exception:
@@ -2516,13 +2507,35 @@ class ScrollBody(tk.Frame):
             pass
 
     @staticmethod
-    def dispatch_wheel(widget, delta):
+    def _scroll_one(sc, n):
+        """让单个滚动区滚动一格；已到头返回 False。滚前刷新 scrollregion。"""
+        cv = sc.cv
+        try:
+            try:
+                bb = cv.bbox("all")
+                if bb:
+                    cv.configure(scrollregion=bb)
+            except Exception:
+                pass
+            top, bot = cv.yview()
+            if n > 0 and bot >= 0.9995:     # 已到底
+                return False
+            if n < 0 and top <= 0.0005:     # 已到顶
+                return False
+            cv.yview_scroll(n, "units")
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def dispatch_wheel(widget, delta, fallback=None):
         """从鼠标所在的控件往上找滚动区，从内到外滚，返回是否滚动过。
 
         - 鼠标停在便签/倒计时的小列表里 -> 滚小列表；小列表到底后接着滚整页。
-        - 鼠标停在页面别处 -> 只滚整页。
-        - 不依赖"给每个后代单独 bind"：Tk 的 bindtags 里没有父控件这一环，
-          以前漏绑的区域（模块标题、卡片间隙）现在也能滚。
+        - 鼠标停在页面别处 -> 滚整页。
+        - fallback（整体页面 body_view）保证无盲区：标题栏、搜索框、卡片固定区
+          这些不在滚动视口里的控件 master 链上没有 ScrollBody，找不到链时回退滚
+          整页；链条上的滚动区都到头了也交给它接住，不会"滚不动/滚不到底"。
         """
         try:
             d = delta or 0
@@ -2542,32 +2555,19 @@ class ScrollBody(tk.Frame):
                     w = w.master
                 except Exception:
                     break
+            # 整体页面作为链条最后一环：内容区控件的 master 链本来就含 body_view，
+            # 这里追加会被去重；标题栏/搜索框/装饰 Canvas 等固定区控件 master 链里
+            # 没有任何滚动区（chain 空），靠它兜底——这就是之前「滚不动」的盲区。
+            if fallback is not None and fallback not in chain:
+                chain.append(fallback)
             if not chain:
                 return False
-            # 列表优先：只滚最内层还能滚的那一层，滚到头才把这一次滚轮传给外层。
-            # （不要把整页和列表一起滚——那样列表还没看完页面就跑掉了。）
-            # 「有时列表滚不动」的两个坑都在这里一起修掉：
-            #   1) scrollregion 可能滞后于真实内容（刚加/删条目、窗口刚缩放），
-            #      这里滚之前刷新一次，保证滚到底的判断和格数按真实内容算；
-            #   2) 到底判断留一点容差，避免浮点误差把「还差一点」误判成到底直接跳过。
+            # 列表优先：只滚最内层还能滚的那一层，滚到头才把这一次滚轮传给外层，
+            # 最后传给整体页面，保证能滚到底。不把多层一起滚，避免列表没看完页面
+            # 就跑掉。scrollregion 滞后、到底浮点误判都在 _scroll_one 里处理。
             for sc in chain:
-                cv = sc.cv
-                try:
-                    try:
-                        bb = cv.bbox("all")
-                        if bb:
-                            cv.configure(scrollregion=bb)
-                    except Exception:
-                        pass
-                    top, bot = cv.yview()
-                    if n > 0 and bot >= 0.9995:     # 这一层已到底
-                        continue
-                    if n < 0 and top <= 0.0005:     # 这一层已到顶
-                        continue
-                    cv.yview_scroll(n, "units")
+                if ScrollBody._scroll_one(sc, n):
                     return True
-                except Exception:
-                    continue
             return False
         except Exception:
             return False
@@ -3775,7 +3775,8 @@ class Pet(tk.Tk, RoundWin):
     def _wheel_global(self, event):
         try:
             ScrollBody.dispatch_wheel(getattr(event, "widget", None),
-                                      getattr(event, "delta", 0))
+                                      getattr(event, "delta", 0),
+                                      fallback=getattr(self, "body_view", None))
         except Exception:
             pass
 
