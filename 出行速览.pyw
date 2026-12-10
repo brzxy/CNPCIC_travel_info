@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121003         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121004         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -1873,7 +1873,12 @@ def round_window(hwnd, w, h, r):
 
     注意：CreateRoundRectRgn 返回 HRGN（64 位句柄），必须声明 restype 为
     c_void_p，否则默认按 c_int 截断成 32 位，SetWindowRgn 拿到的句柄非法、静默失败，
-    圆角区域永远设不上（之前就是这个问题）。"""
+    圆角区域永远设不上（之前就是这个问题）。
+
+    高 DPI 适配：本进程已声明 DPI 感知，tk 的 geometry 坐标就是物理像素，w/h 直接
+    可用。但用 GetWindowRect 读实际物理尺寸更稳妥——多显示器不同缩放、缩放中途
+    重绘时，传入的 w/h 可能与窗口真实尺寸差一两个像素，圆角区域对不上就在四角
+    露出像素残影。半径 r 按物理宽度/传入宽度的比例换算，跟随真实缩放。"""
     if not ctypes or not hwnd:
         return
     try:
@@ -1883,7 +1888,20 @@ def round_window(hwnd, w, h, r):
         gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
         u32.SetWindowRgn.argtypes = [wt.HWND, ctypes.c_void_p, ctypes.c_int]
         u32.SetWindowRgn.restype = ctypes.c_int
-        rgn = gdi32.CreateRoundRectRgn(0, 0, int(w), int(h), int(r * 2), int(r * 2))
+
+        class _RECT(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                        ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+        rc = _RECT()
+        pw, ph = int(w), int(h)
+        pr = int(r)
+        if u32.GetWindowRect(wt.HWND(hwnd), ctypes.byref(rc)):
+            rw, rh = int(rc.right - rc.left), int(rc.bottom - rc.top)
+            if rw > 0 and rh > 0:
+                # 窗口实际物理尺寸；半径按比例缩放（overrideredirect 无边框，rw≈w）
+                pw, ph = rw, rh
+                pr = int(round(r * (rw / float(w or 1))))
+        rgn = gdi32.CreateRoundRectRgn(0, 0, pw, ph, pr * 2, pr * 2)
         u32.SetWindowRgn(wt.HWND(hwnd), rgn, True)
     except Exception:
         pass
@@ -2526,23 +2544,31 @@ class ScrollBody(tk.Frame):
                     break
             if not chain:
                 return False
-            # 链条上所有还能滚的滚动区一起滚：鼠标停在小模块上时，小模块和整页
-            # 同步前进，整页立刻响应（旧逻辑只滚最内层，要等小模块滚到底整页才动，
-            # 多模块时体感就是「页面滚不到底」）。哪个到底了就跳过哪个，不影响其余。
-            moved = False
+            # 列表优先：只滚最内层还能滚的那一层，滚到头才把这一次滚轮传给外层。
+            # （不要把整页和列表一起滚——那样列表还没看完页面就跑掉了。）
+            # 「有时列表滚不动」的两个坑都在这里一起修掉：
+            #   1) scrollregion 可能滞后于真实内容（刚加/删条目、窗口刚缩放），
+            #      这里滚之前刷新一次，保证滚到底的判断和格数按真实内容算；
+            #   2) 到底判断留一点容差，避免浮点误差把「还差一点」误判成到底直接跳过。
             for sc in chain:
                 cv = sc.cv
                 try:
+                    try:
+                        bb = cv.bbox("all")
+                        if bb:
+                            cv.configure(scrollregion=bb)
+                    except Exception:
+                        pass
                     top, bot = cv.yview()
-                    if n > 0 and bot >= 0.999:      # 这一层已到底
+                    if n > 0 and bot >= 0.9995:     # 这一层已到底
                         continue
-                    if n < 0 and top <= 0.001:      # 这一层已到顶
+                    if n < 0 and top <= 0.0005:     # 这一层已到顶
                         continue
                     cv.yview_scroll(n, "units")
-                    moved = True
+                    return True
                 except Exception:
                     continue
-            return moved
+            return False
         except Exception:
             return False
 
@@ -3510,10 +3536,24 @@ class Pet(tk.Tk, RoundWin):
         """按内容自适应窗口高度（要把标题栏、圆角留白和投影边距都算进去），
         并确保窗口始终完整落在屏幕内——之前「点刷新窗口不见了」多数是
         高度撑大后底部超出屏幕造成的。位置用记录的意图坐标，避免未映射时 winfo_x()=0。"""
+        # 重建模块会清空 Canvas 滚动位置，操作便签/倒计时按钮后页面被刷回顶端、
+        # 没法连续操作。_rebuild_modules 在动手前把位置存进 _keep_scroll_top，
+        # 这里优先用它恢复；没有重建时（纯缩放/刷新）沿用当前 yview，保持视野。
+        view = getattr(self, "body_view", None)
+        keep = getattr(self, "_keep_scroll", None)
+        self._keep_scroll = None
+        keep_top = keep[0] if keep else None
+        keep_h = keep[1] if keep else 0
+        if keep_top is None and view is not None:
+            try:
+                keep_top = view.cv.yview()[0]
+                sr = [float(x) for x in view.cv.cget("scrollregion").split()]
+                keep_h = sr[3] - sr[1] if len(sr) == 4 else 0
+            except Exception:
+                keep_top = None
         self.update_idletasks()
         # 先把整体滚动视口展开到内容真实高度，need 才能反映全部模块；
         # 否则视口固定高会让 need 偏小，窗口自动缩得过矮。
-        view = getattr(self, "body_view", None)
         if view is not None:
             view.set_height(max(px(20), view.measure_content()))
             self.update_idletasks()
@@ -3551,6 +3591,19 @@ class Pet(tk.Tk, RoundWin):
             self.update_idletasks()
             view.cv.configure(scrollregion=(0, 0, view_w - view._bar_w,
                                             view.measure_content()))
+            # 恢复滚动位置：按「重建前的像素偏移」还原，而不是按比例——便签勾选
+            # 完成后条目移出今日待办、内容变短，按比例会被稀释、视野漂走。
+            # 内容够不着滚动时跳过，避免把比例夹到 1 反而跳到底。
+            if keep_top is not None and keep_top > 0.0001:
+                try:
+                    bb = [float(x) for x in view.cv.cget("scrollregion").split()]
+                    vh = view.cv.winfo_height()
+                    new_h = bb[3] - bb[1] if bb else 0
+                    if new_h > vh + 1:
+                        old_px = keep_top * keep_h if keep_h else keep_top * new_h
+                        view.cv.yview_moveto(max(0.0, min(1.0, old_px / new_h)))
+                except Exception:
+                    pass
         self._layout_search()            # 宽度变化后查询按钮重新贴右
         if prev != h:                    # 高度没变就不重画，滚动/输入时更顺
             self._paint()
@@ -4554,6 +4607,15 @@ class Pet(tk.Tk, RoundWin):
         f = getattr(self, "modules_frame", None)
         if f is None:
             return
+        # 销毁子控件会清空 Canvas 滚动位置。在动手前先记下来，交给随后 _fit() 恢复：
+        # 操作便签/倒计时按钮后页面不该被刷回顶端，否则没法连续操作。
+        view0 = getattr(self, "body_view", None)
+        if view0 is not None:
+            try:
+                sr = [float(x) for x in view0.cv.cget("scrollregion").split()]
+                self._keep_scroll = (view0.cv.yview()[0], sr[3] - sr[1] if len(sr) == 4 else 0)
+            except Exception:
+                self._keep_scroll = None
         for c in list(f.winfo_children()):
             if c is not getattr(self, "mod_tail", None):
                 c.destroy()
@@ -4584,6 +4646,7 @@ class Pet(tk.Tk, RoundWin):
         except Exception:
             pass
         # 模块换过一批控件：滚动域交给随后 _fit() 刷新；滚轮走全局分发，无需重绑
+        # 滚动位置由 _fit() 统一保存/恢复（所有操作最终都会走 _fit）。
 
     def _make_module_header(self, parent, key, big):
         r = tk.Frame(parent, bg=BG, height=px(20))
@@ -4968,6 +5031,13 @@ class Pet(tk.Tk, RoundWin):
 
         txt.bind("<FocusOut>", lambda e: save(final=True))
         txt.bind("<KeyRelease>", lambda e: save(final=False))
+        # tk.Text 在 class 层自带 <MouseWheel> 绑定，会抢在 bind_all 之前把滚轮
+        # 吃掉——鼠标停在便签文字上时列表就滚不动。在 widget 层截获并交给统一
+        # 分发（列表优先、到头再滚页面），再 break 阻止 Text 自己滚动。
+        def _note_wheel(_e=None):
+            self._wheel_global(_e)
+            return "break"
+        txt.bind("<MouseWheel>", _note_wheel)
         txt._no_drag = True
 
     def _cancel_note_save(self):
@@ -6627,11 +6697,6 @@ class Pet(tk.Tk, RoundWin):
                 tk.Label(sc.inner, text=q, bg=BG, fg=SUB,
                          font=_font(FS["body"]), anchor="w").pack(fill="x", padx=px(10))
         sc.bind_wheel()
-        try:
-            sc.cv.bind("<MouseWheel>", sc._wheel)
-            sc.sb.bind("<MouseWheel>", sc._wheel)
-        except Exception:
-            pass
         # 量真实内容高度再重设窗口高度 + 滚动域，避免最后一行被截断 / 滚不到底
         content_h = sc.measure_content()
         sh = self.winfo_screenheight()
@@ -6933,8 +6998,12 @@ class MiniBar(tk.Toplevel):
         keys = self._capsule_keys()
         # 单栏沿用旧外观（便签栏用便签颜色）；多栏统一白底，栏间用细分隔线
         panel = self._panel_color(keys[0]) if len(keys) == 1 else BG
-        self.cv.create_polygon(round_polygon(M, M, w - M, h - M, r),
-                               fill=panel, outline="", smooth=1)
+        # 面板圆角必须与 round_window 裁的窗口区域严丝合缝：区域是 (0,0,w,h) 半径 r，
+        # 面板若画在 (M,M,w-M,h-M) 就会在弧线边缘露出 MASK 缝，深色背景下就是四角
+        # 那些离散的像素残影。这里让面板比窗口区域外扩 1px、半径 +1，最终外形由
+        # 窗口区域裁切决定；不 smooth（样条会内收留毛边）。内容仍按 M 内边距排版。
+        self.cv.create_polygon(round_polygon(-1, -1, w + 1, h + 1, r + 1),
+                               fill=panel, outline="")
         # 拖动时：主题色边框「液态流动」（dash 相位随时间移动）；平时无边框
         if self._dragging:
             pts = round_polygon(M + 2, M + 2, w - M - 2, h - M - 2, r - 2)
