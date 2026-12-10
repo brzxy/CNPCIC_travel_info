@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 20261220           # 构建号：检查更新用它比大小（每次发新版必须调大）
+APP_BUILD = 2026121001         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -2388,11 +2388,15 @@ class ScrollBody(tk.Frame):
         tk.Frame.__init__(self, master, width=width, height=height, bg=bg)
         self._sw = width          # 注意：不能叫 _w，那会覆盖 tkinter 的控件路径属性
         self._overlay = overlay   # 覆盖式滚动条：浮在右侧留白上，不挤占内容宽度
-        iw = width if overlay else width - px(8)
+        self._bar_w = px(10)      # 滚动条加宽：默认 8px 灰条太细，看不出这里能滚
+        iw = width if overlay else width - self._bar_w
         cv = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
         cv.place(x=0, y=0, width=iw, height=height)
-        sb = tk.Scrollbar(self, orient="vertical", command=cv.yview, width=px(8))
-        sb.place(x=width - px(8), y=0, width=px(8), height=height)
+        # 中灰蓝滑块 + 白色槽，白底上一眼能看出可滚动；主题色变化不影响它（中性色）
+        sb = tk.Scrollbar(self, orient="vertical", command=cv.yview, width=self._bar_w,
+                          troughcolor=bg, bg="#AEB9C5", activebackground=SUB,
+                          bd=0, highlightthickness=0, relief="flat")
+        sb.place(x=width - self._bar_w, y=0, width=self._bar_w, height=height)
         inner = tk.Frame(cv, bg=bg)
         # inner 必须撑满可视宽度：否则里面的行按内容收缩，长名字会被截断
         self._win_item = cv.create_window(0, 0, anchor="nw", window=inner, width=iw)
@@ -2470,18 +2474,20 @@ class ScrollBody(tk.Frame):
     def set_width(self, w):
         """窗口宽度变化后同步视口宽度（覆盖式滚动条不占内容宽度）。"""
         self._sw = w
-        iw = w if self._overlay else w - px(8)
+        bw = self._bar_w
+        iw = w if self._overlay else w - bw
         self.cv.place(x=0, y=0, width=iw, height=self.cv.winfo_height())
-        self.sb.place(x=w - px(8), y=0, width=px(8), height=self.sb.winfo_height())
+        self.sb.place(x=w - bw, y=0, width=bw, height=self.sb.winfo_height())
         self.cv.itemconfig(self._win_item, width=iw)
 
     def set_height(self, h):
         """内容变多/变少后重新设定可视高度。"""
         w = self._sw
-        iw = w if self._overlay else w - px(8)
+        bw = self._bar_w
+        iw = w if self._overlay else w - bw
         self.config(height=h)
         self.cv.place(x=0, y=0, width=iw, height=h)
-        self.sb.place(x=w - px(8), y=0, width=px(8), height=h)
+        self.sb.place(x=w - bw, y=0, width=bw, height=h)
         # Canvas 里的 window item（inner）大小更新有延迟，<Configure> 事件里取 bbox
         # 经常还是旧的值，导致 scrollregion 偏小、滚动条出不来。这里强制先完成布局、
         # 再用 bbox("all") 把滚动域撑到真实内容高度。
@@ -3507,7 +3513,7 @@ class Pet(tk.Tk, RoundWin):
             view.set_width(view_w)
             view.set_height(max(px(30), body_h))
             self.update_idletasks()
-            view.cv.configure(scrollregion=(0, 0, view_w - px(8),
+            view.cv.configure(scrollregion=(0, 0, view_w - view._bar_w,
                                             view.measure_content()))
         self._layout_search()            # 宽度变化后查询按钮重新贴右
         if prev != h:                    # 高度没变就不重画，滚动/输入时更顺
@@ -4657,11 +4663,13 @@ class Pet(tk.Tk, RoundWin):
             pass
         sc.update_idletasks()
         content = sc.measure_content()
-        cap = (px(260) if big else px(120)) + self._list_extra()
+        # 小模块视口给到能看 3~4 张的高度，配合醒目的滚动条，能看出"模块自己能滚"；
+        # 整体页面滚动仍保留，两层各管各的（鼠标在便签上滚列表、在别处滚整页）。
+        cap = (px(260) if big else px(180)) + self._list_extra()
         h = max(px(38), min(content, cap))
         sc.set_height(h)
         try:
-            sc.cv.configure(scrollregion=(0, 0, sc._sw - px(8), content))
+            sc.cv.configure(scrollregion=(0, 0, sc._sw - sc._bar_w, content))
         except Exception:
             pass
         return sc
@@ -5110,11 +5118,11 @@ class Pet(tk.Tk, RoundWin):
             pass
         sc.update_idletasks()
         content = sc.measure_content()
-        cap = (px(250) if big else px(104)) + self._list_extra()
+        cap = (px(250) if big else px(150)) + self._list_extra()
         h = max(px(36), min(content, cap))
         sc.set_height(h)
         try:
-            sc.cv.configure(scrollregion=(0, 0, sc._sw - px(8), content))
+            sc.cv.configure(scrollregion=(0, 0, sc._sw - sc._bar_w, content))
         except Exception:
             pass
 
@@ -6495,7 +6503,7 @@ class Pet(tk.Tk, RoundWin):
         # 显式把滚动域设为真实内容高度：内容超出时滚动条出现、可滚到底；
         # 内容不多时 scrollregion == 可视高度，滚动条自动隐藏。
         try:
-            sc.cv.configure(scrollregion=(0, 0, sc._sw - px(8), content_h))
+            sc.cv.configure(scrollregion=(0, 0, sc._sw - sc._bar_w, content_h))
         except Exception:
             pass
         # 关键修复：把算出的列表高度真正应用到「窗口」上（之前只改了 ScrollBody、
@@ -6562,7 +6570,7 @@ class Pet(tk.Tk, RoundWin):
         list_h = max(px(120), min(content_h, max_list))
         sc.set_height(list_h)
         try:
-            sc.cv.configure(scrollregion=(0, 0, sc._sw - px(8), content_h))
+            sc.cv.configure(scrollregion=(0, 0, sc._sw - sc._bar_w, content_h))
         except Exception:
             pass
         total_h = int(clamp(head_h + list_h + px(16) + BOTTOM_PAD + top, px(220), sh * 0.82))
