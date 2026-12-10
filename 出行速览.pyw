@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121002         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121003         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -2526,19 +2526,23 @@ class ScrollBody(tk.Frame):
                     break
             if not chain:
                 return False
+            # 链条上所有还能滚的滚动区一起滚：鼠标停在小模块上时，小模块和整页
+            # 同步前进，整页立刻响应（旧逻辑只滚最内层，要等小模块滚到底整页才动，
+            # 多模块时体感就是「页面滚不到底」）。哪个到底了就跳过哪个，不影响其余。
+            moved = False
             for sc in chain:
                 cv = sc.cv
                 try:
                     top, bot = cv.yview()
-                    if n > 0 and bot >= 0.999:      # 已到底，交给外层
+                    if n > 0 and bot >= 0.999:      # 这一层已到底
                         continue
-                    if n < 0 and top <= 0.001:      # 已到顶，交给外层
+                    if n < 0 and top <= 0.001:      # 这一层已到顶
                         continue
                     cv.yview_scroll(n, "units")
-                    return True
+                    moved = True
                 except Exception:
                     continue
-            return False
+            return moved
         except Exception:
             return False
 
