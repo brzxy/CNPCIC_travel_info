@@ -1440,7 +1440,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121006         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121007         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -2397,6 +2397,9 @@ class ScrollBody(tk.Frame):
         tk.Frame.__init__(self, master, width=width, height=height, bg=bg)
         self._sw = width          # 注意：不能叫 _w，那会覆盖 tkinter 的控件路径属性
         self._overlay = overlay   # 覆盖式滚动条：浮在右侧留白上，不挤占内容宽度
+        self._pad_bottom = 0      # 滚动域底部额外留白：整体页面用它补偿 BOTTOM_PAD，
+                                  # 所有刷新 scrollregion 的地方都必须带上，否则滚轮
+                                  # 每次滚动都会把它冲掉，最后一张便签又够不着。
         self._bar_w = px(10)      # 滚动条加宽：默认 8px 灰条太细，看不出这里能滚
         iw = width if overlay else width - self._bar_w
         cv = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
@@ -2417,7 +2420,10 @@ class ScrollBody(tk.Frame):
             # 所以先判断还在不在，并吞掉异常（改用可选参数，避免无参调用 TypeError）。
             try:
                 if cv.winfo_exists():
-                    cv.configure(scrollregion=cv.bbox("all"))
+                    bb = cv.bbox("all")
+                    if bb:
+                        cv.configure(scrollregion=(bb[0], bb[1], bb[2],
+                                                   bb[3] + self._pad_bottom))
             except Exception:
                 pass
         inner.bind("<Configure>", _on_inner_cfg)
@@ -2490,7 +2496,8 @@ class ScrollBody(tk.Frame):
             self.cv.update_idletasks()
             bbox = self.cv.bbox("all")
             if bbox:
-                self.cv.configure(scrollregion=bbox)
+                self.cv.configure(scrollregion=(bbox[0], bbox[1], bbox[2],
+                                                bbox[3] + self._pad_bottom))
         except Exception:
             pass
 
@@ -2514,7 +2521,8 @@ class ScrollBody(tk.Frame):
             try:
                 bb = cv.bbox("all")
                 if bb:
-                    cv.configure(scrollregion=bb)
+                    cv.configure(scrollregion=(bb[0], bb[1], bb[2],
+                                               bb[3] + sc._pad_bottom))
             except Exception:
                 pass
             top, bot = cv.yview()
@@ -3592,6 +3600,7 @@ class Pet(tk.Tk, RoundWin):
             # 底部留白 BOTTOM_PAD 被从视口高度里扣掉了，滚动域必须把它加回来：
             # 否则内容看着"刚好装下"(yview 已=1.0)，最后一张便签的下半截却落在
             # 被扣掉的那段留白里，滚到底也够不着——表现就是"滚到底还差一点/切半张"。
+            view._pad_bottom = BOTTOM_PAD
             view.cv.configure(scrollregion=(0, 0, view_w - view._bar_w,
                                             view.measure_content() + BOTTOM_PAD))
             # 恢复滚动位置：按「重建前的像素偏移」还原，而不是按比例——便签勾选
