@@ -8,8 +8,10 @@
 *.xls
 备份/
 
-# 临时文件与缓存
+# 临时文件与缓存（.bak/.tmp 可能含真实姓名，绝不入库）
 *.tmp
 *.new
+*.bak
+*.bak2
 __pycache__/
 *.pyc

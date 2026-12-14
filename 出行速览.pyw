@@ -2,7 +2,8 @@
 """
 CNPCIC 休假助手 · 出行速览（桌面悬浮窗）
 
-双击即可运行，完全离线、零第三方依赖（自带标准库 xlsx 解析器和汉字拼音表）。
+核心功能双击即可运行、零第三方依赖（自带标准库 xlsx 解析器和汉字拼音表）；
+出行查询完全本地、无需联网。自动更新 / Outlook 取表等辅助功能需要网络。
 
 能做什么：
   · 自动找到所在目录（或上级目录）里最新的《TRAVELLING INFORMATION ... .xlsx》
@@ -15,6 +16,29 @@ CNPCIC 休假助手 · 出行速览（桌面悬浮窗）
 命令行调试：
   --cli    只打印结果不开窗口
   --smoke  开窗口 1 秒后自动关闭
+
+模块地图（单文件内的逻辑分层；用编辑器搜索类名即可跳转）：
+  系统层 ── _log / atomic_json_dump / _find_pythonw / _enable_dpi / px / fpx /
+            find_base_dir / bootstrap_data / 各种路径与常量
+  数据层 ── Xlsx（自绘 Excel 解析）/ parse_date_val / NameBook / TravelData /
+            load_extra_pinyin / save_extra_pinyin / cn_to_pinyin 系列
+  业务逻辑层 ── merge_typo_names / score_match / search_people /
+            split_chinese_names / batch_query / known_names / prune_old_travel
+  服务接口层 ── _gh_file / _http_get / _urlopen_cert_fallback / _badge_probe /
+            outlook_fetch / apply_update（更新与 Outlook，统一在此处理网络异常）
+  界面基础组件 ── round_polygon / animate_value / RoundCard / FlatButton /
+            Tooltip / ScrollBody / RoundWin / Popup / ThemeSpin
+  界面业务窗口 ── SettingsWin（设置）/ Pet（主窗，最大）/ MiniBar（胶囊）/
+            ReminderBubble（提醒气泡）
+
+改动定位提示：
+  · 改出行状态/名单 → TravelData.status_on / events_on / load
+  · 改姓名识别 → NameBook / cn_to_pinyin / merge_typo_names
+  · 改数据保存 → atomic_json_dump / Pet.save_cfg / NameBook.save
+  · 改更新逻辑 → SettingsWin._check_update / _apply_update / _urlopen_cert_fallback
+  · 改滚动 → ScrollBody / Pet._wheel_global / Pet._fit
+  · 改便签倒计时 → Pet 里 _note_* / _countdown_* 方法
+本文件刻意保持单文件：升级只需替换一个 pyw，拷贝到别的电脑也只需一个文件。
 """
 
 import os
@@ -39,6 +63,40 @@ DEBUG = bool(os.environ.get("PET_DEBUG"))
 def _log(msg):
     if DEBUG:
         sys.stderr.write("[pet] %s\n" % msg)
+
+
+def atomic_json_dump(path, obj, keep_bak=True):
+    """原子写 JSON：临时文件写完整并 fsync 后 os.replace，避免写一半损坏原文件。
+
+    成功时可选把旧文件留一份 .bak（首次写入或旧文件不存在则不留）。
+    任何异常都向上抛出，由调用方决定静默还是提示用户。
+    """
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp"
+    try:
+        with io.open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        if keep_bak and os.path.exists(path):
+            try:
+                with io.open(path, "rb") as src, io.open(path + ".bak", "wb") as dst:
+                    dst.write(src.read())
+            except Exception:
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
 
 
 # ============================================================ 解释器自愈
@@ -269,6 +327,7 @@ def _iter_xml(zf, member, tag):
                 el.clear()
 
 
+# ============================ 数据层 · Excel 解析 ============================
 class Xlsx(object):
     """只读 xlsx：共享字符串、样式、逐行的 {列号: 值}。"""
 
@@ -865,6 +924,7 @@ def cn_partial_pinyin(name):
 
 
 # ============================================================ 姓名对照表
+# ============================ 数据层 · 姓名库 ============================
 class NameBook(object):
     """英文全名 <-> 中文名。
 
@@ -886,6 +946,10 @@ class NameBook(object):
             with open(self.path, encoding="utf-8") as f:
                 raw = json.load(f)
         except Exception:
+            return
+        # 根节点必须是 dict：合法 JSON 但结构是 list/str 时，下面 .items() 会直接崩掉启动。
+        if not isinstance(raw, dict):
+            _log("姓名库格式异常（根节点非对象），已忽略")
             return
         fixed = 0
         for k, v in raw.items():
@@ -911,7 +975,6 @@ class NameBook(object):
 
     def save(self):
         try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
             out = {}
             for k in sorted(self.data):
                 rec = self.data[k]
@@ -920,10 +983,9 @@ class NameBook(object):
                 out[k] = {"cn": rec.get("cn", ""), "alias": rec.get("alias", []),
                           "src": rec.get("src", "auto"),
                           "pinned": bool(rec.get("pinned"))}
-            with open(self.path, "w", encoding="utf-8") as f:
-                json.dump(out, f, ensure_ascii=False, indent=1)
-        except Exception:
-            pass
+            atomic_json_dump(self.path, out)
+        except Exception as e:
+            _log("姓名库保存失败: %s" % e)
 
     # ------------------------------------------------ 查询
     @staticmethod
@@ -1004,6 +1066,7 @@ class NameBook(object):
 
 
 # ============================================================ 出行表数据
+# ============================ 数据层 · 出行数据 ============================
 class TravelData(object):
     def __init__(self):
         self.path = None
@@ -1103,9 +1166,15 @@ class TravelData(object):
                 if d:
                     rec.append((d, kind))
         self.name_variants = merge_typo_names(people, book)
+        # 同一人同一天若既到达又出发，归并为一条「到达」（在岗优先，与业务口径一致）。
+        # 归并让 status_on（遍历覆盖）与 events_on（双名单）看到的是同一份标准事件，
+        # 避免同一人同时出现在到达名单和休假名单、或状态判断被后到的 depart 覆盖。
         for k in people:
-            # 同一天既有到达又有出发时，以「到达」为准
-            people[k].sort(key=lambda x: (x[0], 0 if x[1] == "arrive" else 1))
+            by_day = {}
+            for d, kind in people[k]:
+                if d not in by_day or (kind == "arrive" and by_day[d] == "depart"):
+                    by_day[d] = kind
+            people[k] = sorted(by_day.items(), key=lambda x: x[0])
 
         # 没解析出任何出发/到达日期 —— 多半拖错表了（比如计划表、随机表格）。
         # 直接拒绝，避免用空数据覆盖掉真正的数据源。
@@ -1216,6 +1285,7 @@ class TravelData(object):
 
 
 # ============================================================ 搜索 / 批量
+# ==================== 业务逻辑层 · 查询与匹配 ====================
 def score_match(q, t):
     if not q or not t:
         return None
@@ -1440,7 +1510,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121010         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121011         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -1630,6 +1700,7 @@ def _hue_color(h):
     return col
 
 
+# ============ 服务接口层 · GitHub 更新 / Outlook（网络与异常统一在此） ============
 def _gh_file(path):
     """从 GitHub API 读仓库文件（带 token，无 raw CDN 缓存）。"""
     import base64
@@ -1680,21 +1751,27 @@ def _badge_probe(pet):
     import time as _time
 
     def work():
+        # 三态：available(有新版) / latest(已最新) / unknown(网络异常)。
+        # 失败时不再误判成"已最新"，也不刷新有效缓存时间，避免缓存期内一直显示错误结论。
+        state = "unknown"
         has = False
         try:
             info = json.loads(_gh_file("version.json").decode("utf-8-sig"))
-            has = int(info.get("build", 0)) > APP_BUILD
+            remote_build = int(info.get("build", 0))
+            state = "available" if remote_build > APP_BUILD else "latest"
+            has = (state == "available")
         except Exception:
-            pass
-        try:
+            state = "unknown"
+        pet._badge_state = state
+        if state != "unknown":
+            # 只有成功拿到版本清单才更新缓存；失败时保留上次成功的时间戳与状态。
             pet._badge_ts = _time.time()
             pet._badge_has = has
-        except Exception:
-            pass
-        try:
-            pet._safe_after(0, lambda h=has: pet._set_badge(h))
-        except Exception:
-            pass
+            try:
+                pet._safe_after(0, lambda h=has: pet._set_badge(h))
+            except Exception:
+                pass
+        # unknown 时保留原红点，不做任何刷新（静默探测本就不该打扰用户）。
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -2101,6 +2178,7 @@ if ctypes:
             return False
 
 
+# ====================== 界面基础组件 · 自绘控件 ======================
 class RoundCard(tk.Canvas):
     """圆角卡片，可带悬停描边和点击动作。"""
 
@@ -2848,6 +2926,7 @@ class Popup(tk.Toplevel, RoundWin):
 
 
 # ============================================================ 主窗口
+# ======================== 界面业务窗口 · 设置 ========================
 class SettingsWin(tk.Toplevel, RoundWin):
     """标题栏右键弹出的设置窗口（所有可调项集中在这里）。"""
 
@@ -3067,6 +3146,20 @@ class SettingsWin(tk.Toplevel, RoundWin):
                 text = raw.decode("utf-8-sig").replace("\r\n", "\n")
                 if "APP_BUILD" not in text or len(text) < 100000:
                     raise ValueError("下载内容不像完整脚本，已放弃")
+                # 完整性加固：① 下载脚本里的 APP_BUILD 必须与 version.json 声明一致，
+                # 防止拿到旧版/被替换的文件；② 语法编译检查，防止残缺脚本替换掉能用的程序。
+                import re as _re
+                mm = _re.search(r"^\s*APP_BUILD\s*=\s*(\d+)", text, _re.M)
+                if not mm:
+                    raise ValueError("下载脚本缺少 APP_BUILD，已放弃")
+                got_build = int(mm.group(1))
+                if got_build != remote:
+                    raise ValueError("下载脚本构建号(%d)与版本清单(%d)不一致，已放弃"
+                                     % (got_build, remote))
+                try:
+                    compile(text, UPDATE_SCRIPT_NAME, "exec")
+                except SyntaxError as se:
+                    raise ValueError("下载脚本语法检查失败（第%s行），已放弃" % se.lineno)
                 self._safe_after(0, lambda t=text, i=info: self._apply_update(t, i))
             except Exception as e:
                 self._safe_after(0, lambda e=e: self.pet._toast("检查更新失败：%s" % e))
@@ -3078,14 +3171,36 @@ class SettingsWin(tk.Toplevel, RoundWin):
     def _apply_update(self, text, info):
         target = os.path.abspath(__file__)
         tmp = target + ".new"
+        bak = target + ".bak"
+        # 替换前先备份当前可用版本：万一新文件有问题，可手动把 .bak 改回来。
+        backup_ok = False
+        try:
+            if os.path.exists(target):
+                with io.open(target, "rb") as src, io.open(bak, "wb") as dst:
+                    dst.write(src.read())
+                backup_ok = True
+        except Exception:
+            backup_ok = False
         try:
             with io.open(tmp, "w", encoding="utf-8", newline="\r\n") as f:
                 f.write(text)
+            # 再校验一次落盘文件：确认写完整、语法仍正确，才替换正在运行的程序。
+            with io.open(tmp, encoding="utf-8") as f:
+                written = f.read()
+            compile(written, UPDATE_SCRIPT_NAME, "exec")
             os.replace(tmp, target)
-            self.pet._toast("已更新到 %s，请重启悬浮窗生效" %
-                            (info.get("version") or ("build %s" % info.get("build"))))
+            self.pet._toast("已更新到 %s，请重启悬浮窗生效（旧版备份在 %s）" %
+                            (info.get("version") or ("build %s" % info.get("build")),
+                             os.path.basename(bak) if backup_ok else "未生成"))
         except Exception as e:
-            self.pet._toast("下载成功但替换失败（%s），新文件在：%s" % (e, tmp))
+            # 替换失败：清理残留临时文件；若备份成功，原程序从未被改动，无需回滚。
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            self.pet._toast("下载成功但替换失败（%s），原程序未改动%s" %
+                            (e, "；旧版备份在 %s" % os.path.basename(bak) if backup_ok else ""))
 
     def destroy(self):
         try:
@@ -3106,6 +3221,7 @@ CURSORS = {"nw": "size_nw_se", "se": "size_nw_se",
            "n": "size_ns", "s": "size_ns"}
 
 
+# ====================== 界面业务窗口 · 主窗口 Pet ======================
 class Pet(tk.Tk, RoundWin):
     def __init__(self):
         tk.Tk.__init__(self)
@@ -3268,31 +3384,21 @@ class Pet(tk.Tk, RoundWin):
         return cfg
 
     def save_cfg(self):
-        try:
-            os.makedirs(os.path.dirname(CFG_JSON), exist_ok=True)
-            cfg_out = dict(self.cfg)
-            cfg_out.pop("notes", None)       # 便签内容只放单独文件
-            cfg_out.pop("countdowns", None)  # 倒计时同理，复制配置/脚本不会带走
-            with open(CFG_JSON, "w", encoding="utf-8") as f:
-                json.dump(cfg_out, f, ensure_ascii=False, indent=1)
-        except Exception:
-            pass
-        try:
-            nj = note_json_path()
-            os.makedirs(os.path.dirname(nj), exist_ok=True)
-            with open(nj, "w", encoding="utf-8") as f:
-                json.dump({"notes": self.cfg.get("notes") or []}, f,
-                          ensure_ascii=False, indent=1)
-        except Exception:
-            pass
-        try:
-            cj = countdown_json_path()
-            os.makedirs(os.path.dirname(cj), exist_ok=True)
-            with open(cj, "w", encoding="utf-8") as f:
-                json.dump({"countdowns": self.cfg.get("countdowns") or []}, f,
-                          ensure_ascii=False, indent=1)
-        except Exception:
-            pass
+        cfg_out = dict(self.cfg)
+        cfg_out.pop("notes", None)       # 便签内容只放单独文件
+        cfg_out.pop("countdowns", None)  # 倒计时同理，复制配置/脚本不会带走
+        for path, obj in ((CFG_JSON, cfg_out),
+                          (note_json_path(), {"notes": self.cfg.get("notes") or []}),
+                          (countdown_json_path(), {"countdowns": self.cfg.get("countdowns") or []})):
+            try:
+                atomic_json_dump(path, obj)
+            except Exception as e:
+                # 原子写入失败：留下明确日志，避免"改了设置、重启又没了"却毫不知情。
+                _log("保存失败 %s: %s" % (os.path.basename(path), e))
+                try:
+                    self._toast("保存 %s 失败，改动可能未保存" % os.path.basename(path))
+                except Exception:
+                    pass
         try:
             if self.mini and self.mini.winfo_exists():
                 self.mini._paint()
@@ -4240,17 +4346,32 @@ class Pet(tk.Tk, RoundWin):
         self.load_path(path)
 
     def _copy_file(self, src, dst):
-        """分块复制，比 shutil.copy2 更好排查问题（大文件/被占用时）。"""
+        """分块复制到临时文件，再原子替换目标。
+
+        os.replace 本身支持覆盖已存在文件，不需要先 os.remove(dst)——
+        先删后替换会在"删成功、替换失败"时把旧文件弄丢。失败时清理临时文件。
+        """
         tmp = dst + ".tmp"
-        with open(src, "rb") as fsrc, open(tmp, "wb") as fdst:
-            while True:
-                chunk = fsrc.read(1024 * 256)
-                if not chunk:
-                    break
-                fdst.write(chunk)
-        if os.path.exists(dst):
-            os.remove(dst)
-        os.replace(tmp, dst)
+        try:
+            with open(src, "rb") as fsrc, open(tmp, "wb") as fdst:
+                while True:
+                    chunk = fsrc.read(1024 * 256)
+                    if not chunk:
+                        break
+                    fdst.write(chunk)
+                fdst.flush()
+                try:
+                    os.fsync(fdst.fileno())
+                except Exception:
+                    pass
+            os.replace(tmp, dst)   # 原子覆盖；失败时 dst 保持原样
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            raise
         self._dnd_log("已复制到脚本目录：%s" % os.path.basename(dst))
         _log("已导入：%s" % dst)
         return dst
@@ -6932,6 +7053,7 @@ class Pet(tk.Tk, RoundWin):
         self.after(120000, self._tick)
 
 
+# ======================== 界面业务窗口 · 胶囊 ========================
 class MiniBar(tk.Toplevel):
     """最小化后的悬浮小胶囊：今天到/休人数，点一下恢复。
     苹果风：圆角白面板 + 柔和投影；拖动时边框出现「液态流动」高亮（仅拖动那几秒跑，松手即停）。"""
@@ -7363,16 +7485,18 @@ OUTLOOK_NOT_RUNNING = "Outlook 没有运行，已跳过自动取表（打开 Out
 
 
 def prune_old_travel(folder, keep_path):
-    """新表到手后，删掉同一目录里更旧的出行表。
+    """新表到手后，把同一目录里更旧的出行表移到 归档/ 子目录（不删除）。
 
-    只处理 TRAVELLING INFORMATION*.xlsx；只删"文件名日期确实更旧"的那些，
-    日期认不出来的一律留着（保守）；删不掉（比如 Excel 正开着）就跳过，不报错。
-    返回被删掉的文件名列表。
+    只处理 TRAVELLING INFORMATION*.xlsx；只处理"文件名日期确实更旧"的那些，
+    日期认不出来的一律留着（保守）。归档到子目录后，旧表既不干扰自动识别，
+    又保留了历史行程资料；移不动（比如 Excel 正开着）就跳过，不报错。
+    返回被归档的文件名列表。
     """
-    removed = []
+    archived = []
     try:
         keep = os.path.abspath(keep_path)
         keep_d = TravelData._date_from_filename(keep_path)
+        dest_dir = os.path.join(folder, "归档")
         for fn in os.listdir(folder):
             low = fn.lower()
             if not low.startswith("travelling information"):
@@ -7383,18 +7507,23 @@ def prune_old_travel(folder, keep_path):
             if full == keep:
                 continue
             d = TravelData._date_from_filename(fn)
-            if not (keep_d and d):        # 日期认不出来就不删，避免误删
+            if not (keep_d and d):        # 日期认不出来就不动，避免误处理
                 continue
-            if d >= keep_d:               # 只删更旧的
+            if d >= keep_d:               # 只处理更旧的
                 continue
             try:
-                os.remove(full)
-                removed.append(fn)
+                if not os.path.isdir(dest_dir):
+                    os.makedirs(dest_dir, exist_ok=True)
+                target = os.path.join(dest_dir, fn)
+                if os.path.exists(target):
+                    continue              # 已归档过，跳过
+                os.replace(full, target)  # 原子移动；失败则原文件保持不动
+                archived.append(fn)
             except Exception:
                 pass
     except Exception:
         pass
-    return removed
+    return archived
 
 
 def outlook_fetch(dest_dir, cfg=None):
@@ -7490,10 +7619,10 @@ def outlook_fetch(dest_dir, cfg=None):
         if os.path.exists(dest):
             if key and cfg.get("outlook_last") == key:
                 old = prune_old_travel(dest_dir, dest)
-                return None, ("本地已是最新：%s" % fn) + ("，已清理旧表 %d 份" % len(old) if old else "")
+                return None, ("本地已是最新：%s" % fn) + ("，已归档旧表 %d 份" % len(old) if old else "")
             if mail_ts and os.path.getmtime(dest) >= mail_ts:
                 old = prune_old_travel(dest_dir, dest)
-                return None, ("本地已是最新：%s" % fn) + ("，已清理旧表 %d 份" % len(old) if old else "")
+                return None, ("本地已是最新：%s" % fn) + ("，已归档旧表 %d 份" % len(old) if old else "")
         try:
             att.SaveAsFile(dest)                    # 只读邮件 -> 写到我们自己的目录
         except Exception as e:
@@ -7503,7 +7632,7 @@ def outlook_fetch(dest_dir, cfg=None):
         old = prune_old_travel(dest_dir, dest)      # 新表到手，旧表就可以删了
         msg = "已从 Outlook 取到：%s" % fn
         if old:
-            msg += "，已清理旧表 %d 份" % len(old)
+            msg += "，已归档旧表 %d 份" % len(old)
         return dest, msg
     finally:
         try:
