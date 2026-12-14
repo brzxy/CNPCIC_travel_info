@@ -1905,7 +1905,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v6"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121402         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121403         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -8511,6 +8511,22 @@ class MiniBar(tk.Toplevel):
         except Exception:
             return 0, 0
 
+    def _travel_stale(self):
+        """出行数据是否疑似未更新：只认 V04 里「超过阈值未更新」那条。
+
+        V04 也可能来自「表格日期晚于今天」，那种不是过期，不挂黄点。
+        """
+        for d in (getattr(self.pet, "diagnostics", []) or []):
+            if d.get("code") == "V04" and "未更新" in (d.get("desc") or ""):
+                return True
+        return False
+
+    def _travel_state(self):
+        """胶囊数据状态：读不到数据 > 数据过期 > 正常（只显示一个点）。"""
+        if getattr(self.pet, "_no_data", False):
+            return "no_data"
+        return "stale" if self._travel_stale() else "ok"
+
     def _travel_summary(self):
         d = self.pet.today
         dep, arr = self.pet.data.events_on(d)
@@ -8519,6 +8535,11 @@ class MiniBar(tk.Toplevel):
         when = dt.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M") if ts else "—"
         na, nd = self._travel_alerts()
         s = "今日到达%d人 / 休假%d人\n最近更新：%s" % (len(arr), len(dep), when)
+        state = self._travel_state()
+        if state == "no_data":
+            s += "\n读不到数据"
+        elif state == "stale":
+            s += "\n数据疑似未更新"
         if na:
             s += "\n数据异常：%d项未查看" % na
         if nd:
@@ -8541,11 +8562,12 @@ class MiniBar(tk.Toplevel):
         d = self.pet.today
         dep, arr = self.pet.data.events_on(d)
         cx = (x0 + x1) // 2
-        # 数据状态小点：正常 / 过期 / 读取失败（只用一个点，不堆叠颜色）
-        codes = {x.get("code") for x in (getattr(self.pet, "diagnostics", []) or [])}
-        dot = "#C0392B" if getattr(self.pet, "_no_data", False) else (
-            ORANGE if "V04" in codes else GREEN)
-        self.cv.create_oval(x0 + px(8), px(11), x0 + px(13), px(16), fill=dot, outline="")
+        # 数据状态小点：正常不显示；读不到数据挂红点，数据疑似未更新挂黄点（只显示一个）。
+        state = self._travel_state()
+        dot_color = {"no_data": RED, "stale": ORANGE}.get(state)
+        if dot_color:
+            self.cv.create_oval(x0 + px(8), px(11), x0 + px(13), px(16),
+                                fill=dot_color, outline="")
         self.cv.create_text(cx, px(14), text=fmt_date_cn(d),
                             fill=SUB, font=_font(FS["small"]))
         self.cv.create_text(cx - px(28), px(34), text="到%d" % len(arr),
