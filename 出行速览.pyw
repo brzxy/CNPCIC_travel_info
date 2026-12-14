@@ -47,11 +47,14 @@ import re
 import sys
 import json
 import glob
+import shutil
 import math
 import time
 import zipfile
 import threading
 import colorsys
+import hashlib
+import calendar
 import urllib.parse
 import datetime as dt
 from xml.etree import ElementTree as ET
@@ -1129,6 +1132,10 @@ class TravelData(object):
     def load(self, path, book=None):
         self.error = None
         self.name_variants = {}
+        self.raw_events = []
+        self.invalid_cells = []
+        self.source_meta = {}
+        self.calendar = CalendarIndex()
         try:
             self.mtime = os.path.getmtime(path)
         except OSError:
@@ -1151,21 +1158,34 @@ class TravelData(object):
         _log("cols name=%s depart=%s arrive=%s first=%s" % (name_col, dep_col, arr_col, first_row))
 
         people = {}
+        raw_events, invalid_cells = [], []
         for rno, cells in rows:
             if rno < first_row:
                 continue
             nm = cells.get(name_col)
             if not isinstance(nm, str) or not nm.strip():
                 continue
-            nm = re.sub(r"\s+", " ", nm.strip()).upper()
+            raw_name = nm.strip()
+            nm = re.sub(r"\s+", " ", raw_name).upper()
             rec = people.setdefault(nm, [])
             for col, kind in ((dep_col, "depart"), (arr_col, "arrive")):
                 if not col:
                     continue
-                d = parse_date_val(cells.get(col))
+                raw = cells.get(col)
+                d = parse_date_val(raw)
                 if d:
                     rec.append((d, kind))
+                    # v6：保留原始行，供重复/冲突/日期问题定位到 Excel 行
+                    raw_events.append({"row_no": rno, "raw_name": raw_name,
+                                       "person_key": nm, "event_type": kind,
+                                       "event_date": d.isoformat(), "source_column": col})
+                elif raw is not None and str(raw).strip():
+                    invalid_cells.append({"row_no": rno, "raw_name": raw_name,
+                                          "column": col, "raw_value": str(raw),
+                                          "expected_type": "date", "event_type": kind})
         self.name_variants = merge_typo_names(people, book)
+        for e in raw_events:                      # 合并变体后，事件主键统一指向主名
+            e["person_key"] = self.name_variants.get(e["person_key"], e["person_key"])
         # 同一人同一天若既到达又出发，归并为一条「到达」（在岗优先，与业务口径一致）。
         # 归并让 status_on（遍历覆盖）与 events_on（双名单）看到的是同一份标准事件，
         # 避免同一人同时出现在到达名单和休假名单、或状态判断被后到的 depart 覆盖。
@@ -1185,6 +1205,25 @@ class TravelData(object):
         self.path = path
         self.file_name = os.path.basename(path)
         self.people = people
+        self.raw_events = raw_events
+        self.invalid_cells = invalid_cells
+        self.calendar = CalendarIndex(people)
+        fdate = parse_filename_date(path)
+        mtime = getattr(self, "mtime", 0) or 0
+        basis = "filename_date" if fdate else ("file_mtime" if mtime else "")
+        try:
+            mdate = dt.datetime.fromtimestamp(mtime).date() if mtime else None
+        except (OSError, ValueError, OverflowError):
+            mdate = None
+        self.source_meta = {
+            "source_path": path, "file_name": self.file_name,
+            "file_mtime": mdate.isoformat() if mdate else "",
+            "filename_date": fdate.isoformat() if fdate else "",
+            "stale_basis": basis,
+            "loaded_at": time.time(),
+            "semantic_hash": event_semantic_hash(people),
+            "name_variants": dict(self.name_variants or {}),
+        }
         return True
 
     @staticmethod
@@ -1282,6 +1321,362 @@ class TravelData(object):
             else:
                 off += 1
         return on, off, gone
+
+
+# ============================================================ v6 数据层
+# 数据诊断 / 版本快照与差异 / 日期索引：均为纯逻辑，不依赖 Tk，可单独测试。
+# 业务澄清：「只定离开票、不定返岗票」属正常情况，连续同类型事件不算可疑。
+DIAG_LEVELS = ("high", "medium", "low", "info")
+DIAG_LEVEL_CN = {"high": "高", "medium": "中", "low": "低", "info": "提示"}
+_MONTHS_EN = {"JANUARY": 1, "FEBRUARY": 2, "MARCH": 3, "APRIL": 4, "MAY": 5,
+              "JUNE": 6, "JULY": 7, "AUGUST": 8, "SEPTEMBER": 9, "OCTOBER": 10,
+              "NOVEMBER": 11, "DECEMBER": 12,
+              "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "JUN": 6, "JUL": 7,
+              "AUG": 8, "SEP": 9, "SEPT": 9, "OCT": 10, "NOV": 11, "DEC": 12}
+
+
+def parse_filename_date(path):
+    """从 TRAVELLING INFORMATION 14th DECEMBER 2026.xlsx 取日期；失败返回 None。"""
+    base = os.path.basename(path or "")
+    m = re.search(r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+)\s+(\d{4})", base)
+    if not m:
+        return None
+    mon = _MONTHS_EN.get(m.group(2).upper())
+    if not mon:
+        return None
+    try:
+        return dt.date(int(m.group(3)), mon, int(m.group(1)))
+    except ValueError:
+        return None
+
+
+def event_semantic_hash(people):
+    """规范化事件集合摘要；文件名/修改时间变化但事件相同 → 摘要不变。"""
+    parts = []
+    for nm in sorted((people or {}).keys()):
+        for d, k in people[nm]:
+            parts.append("%s|%s|%s" % (nm, d.isoformat(), k))
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+class TravelValidator:
+    """按当前导入表做轻量校验，只产出诊断，不改 people、不改源文件。
+
+    用户口径（2026-12-14 定稿）：只报真正要人核对的硬问题——
+      日期非法(高)：完全无法识别的日期；OPEN 是业务状态码，不算异常。
+      重复记录(中)：同一人按表格行顺序「连续同类型」（连续离开/连续到达）。
+      同日冲突(中)：同一天既有到达又有离开。
+    久离/久来人员是业务关注项、不做提示；数据日期过旧也不再进检查清单。
+    """
+
+    def __init__(self, stale_days=7, abnormal_days=60):
+        self.stale_days = int(stale_days or 7)
+        self.abnormal_days = int(abnormal_days or 60)
+
+    def validate(self, data, today=None):
+        out = []
+        today = today or dt.date.today()
+
+        def add(code, level, category, desc, action, person="", date="", row=""):
+            out.append({"code": code, "level": level, "category": category,
+                        "person": person, "date": str(date or ""), "row": row,
+                        "desc": desc, "action": action})
+
+        for c in getattr(data, "invalid_cells", []) or []:
+            raw = str(c.get("raw_value", "") or "").strip()
+            # OPEN 是「尚未确定返岗日」的业务状态码，不是录入错误，不算异常
+            if not raw or raw.upper() == "OPEN":
+                continue
+            add("V01", "high", "日期异常",
+                "日期无法识别：第%s行，%s，%s字段（原值：%s）。" % (
+                    c.get("row_no", "?"), c.get("raw_name", "?"),
+                    "出发" if c.get("event_type") == "depart" else "到达", raw),
+                "核对原表该单元格；程序不会自动清空或猜测日期。",
+                c.get("raw_name", ""), "", c.get("row_no", ""))
+
+        # 重复记录：同一人按表格行顺序，连续两条以上同为离开/同为到达才算。
+        # 同一天同类型重复也算（它们必然相邻）；隔了一条相反类型就重置。
+        by_person = {}
+        for e in getattr(data, "raw_events", []) or []:
+            k = e.get("person_key") or e.get("raw_name") or ""
+            if k:
+                by_person.setdefault(k, []).append(e)
+        for person in sorted(by_person):
+            evs = sorted(by_person[person], key=lambda x: (x.get("row_no") or 0))
+            seg = [evs[0]]
+            for e in evs[1:]:
+                if e.get("event_type") == seg[-1].get("event_type"):
+                    seg.append(e)
+                    continue
+                if len(seg) >= 2:
+                    typ = "离开" if seg[-1].get("event_type") == "depart" else "到达"
+                    rows = "、".join(str(x.get("row_no", "?")) for x in seg)
+                    add("V02", "medium", "重复记录",
+                        "连续%s：%s，第%s行（请核对是否重复录入）。" % (typ, person, rows),
+                        "相邻两行同为%s，通常是同一行程重复录入；仅供核对，不改动名单。" % typ,
+                        person, seg[-1].get("event_date", ""), rows)
+                seg = [e]
+            if len(seg) >= 2:
+                typ = "离开" if seg[-1].get("event_type") == "depart" else "到达"
+                rows = "、".join(str(x.get("row_no", "?")) for x in seg)
+                add("V02", "medium", "重复记录",
+                    "连续%s：%s，第%s行（请核对是否重复录入）。" % (typ, person, rows),
+                    "相邻两行同为%s，通常是同一行程重复录入；仅供核对，不改动名单。" % typ,
+                    person, seg[-1].get("event_date", ""), rows)
+
+        by_day = {}
+        for e in getattr(data, "raw_events", []) or []:
+            k = (e.get("person_key") or e.get("raw_name") or "", e.get("event_date"))
+            by_day.setdefault(k, set()).add(e.get("event_type"))
+        for (person, day), kinds in sorted(by_day.items()):
+            if "depart" in kinds and "arrive" in kinds:
+                add("V03", "medium", "同日冲突",
+                    "同日存在到达及离开记录：%s，%s（请核实）。" % (person, day),
+                    "状态沿用 v5 既有计算口径（同日归为到达），不由检查器改写。",
+                    person, day)
+
+        meta = getattr(data, "source_meta", {}) or {}
+        basis = meta.get("stale_basis") or ""
+        when = meta.get("filename_date") if basis == "filename_date" else meta.get("file_mtime")
+        if isinstance(when, str) and when.strip():
+            try:
+                when = dt.date.fromisoformat(when.strip()[:10])
+            except ValueError:
+                when = None
+        elif isinstance(when, (int, float)) and when > 0:
+            try:
+                when = dt.datetime.fromtimestamp(when).date()
+            except (OSError, ValueError, OverflowError):
+                when = None
+        elif isinstance(when, dt.datetime):
+            when = when.date()
+        if isinstance(when, dt.date):
+            age = (today - when).days
+            if age > self.stale_days:
+                add("V04", "info", "数据日期",
+                    "计划表已超过%d天未更新：%s（%s，%s）。" % (
+                        self.stale_days, when.isoformat(),
+                        "表格日期" if basis == "filename_date" else "文件修改时间",
+                        "距今%d天" % age),
+                    "确认是否有更新的出行表；阈值可在设置里调整或关闭本项提醒。")
+            elif age < 0:
+                add("V04", "info", "数据日期",
+                    "计划表日期晚于今天：%s（%s）。" % (
+                        when.isoformat(), "表格日期" if basis == "filename_date" else "文件修改时间"),
+                    "核对表格日期是否录入有误。")
+
+        # V05「久离/久来人员」按用户口径不再提示（业务关注项，非格式错误，量大且常态化）
+        rank = {lv: i for i, lv in enumerate(DIAG_LEVELS)}
+        out.sort(key=lambda x: (rank.get(x["level"], 9), x["category"], x["person"], x["row"]))
+        return out
+
+
+class TravelSnapshotStore:
+    """本地保存规范化版本快照、差异摘要和已查看状态；失败不阻断主流程。"""
+
+    def __init__(self, root=None, retention=30):
+        self.root = root or os.path.join(DATA_DIR, "出行历史")
+        self.snap_dir = os.path.join(self.root, "snapshots")
+        self.diff_dir = os.path.join(self.root, "diffs")
+        self.excel_dir = os.path.join(self.root, "Excel存档")
+        self.review_path = os.path.join(self.root, "review_state.json")
+        self.retention = max(1, int(retention or 30))
+
+    def _ensure(self):
+        os.makedirs(self.snap_dir, exist_ok=True)
+        os.makedirs(self.diff_dir, exist_ok=True)
+
+    def archive_excel(self, src_path, sid):
+        """把当前 Excel 原件复制一份归档，返回归档绝对路径。
+        用户是同名覆盖式更新，不归档就再也调不出上一版原件。
+        文件名带快照时间戳，避免同名覆盖；按 retention 清理最旧的。
+        """
+        if not src_path or not os.path.isfile(src_path):
+            return ""
+        try:
+            os.makedirs(self.excel_dir, exist_ok=True)
+            base = os.path.basename(src_path)
+            stem, ext = os.path.splitext(base)
+            safe = re.sub(r"[^\w\u4e00-\u9fff.-]", "_", stem)[:60]
+            name = "%s_%s%s" % (str(sid)[:20], safe, ext or ".xlsx")
+            out = os.path.join(self.excel_dir, name)
+            if not os.path.exists(out):
+                shutil.copy2(src_path, out)
+            files = sorted(glob.glob(os.path.join(self.excel_dir, "*" + (ext or ".xlsx"))))
+            for old in files[:-self.retention]:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+            return out
+        except Exception as e:
+            _log("archive excel failed: %s" % e)
+            return ""
+
+    @staticmethod
+    def _read(path):
+        try:
+            with io.open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    def latest(self):
+        try:
+            files = sorted(glob.glob(os.path.join(self.snap_dir, "*.json")))
+            return self._read(files[-1]) if files else None
+        except Exception:
+            return None
+
+    def list_recent(self, n=None):
+        try:
+            files = sorted(glob.glob(os.path.join(self.snap_dir, "*.json")), reverse=True)[:n or self.retention]
+            return [x for x in (self._read(f) for f in files) if x]
+        except Exception:
+            return []
+
+    def append(self, snapshot):
+        self._ensure()
+        sid = snapshot.get("snapshot_id") or time.strftime("%Y%m%d%H%M%S")
+        path = os.path.join(self.snap_dir, sid + ".json")
+        snapshot = dict(snapshot)
+        snapshot["snapshot_id"] = sid
+        atomic_json_dump(path, snapshot, keep_bak=False)
+        files = sorted(glob.glob(os.path.join(self.snap_dir, "*.json")))
+        for old in files[:-self.retention]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        return snapshot
+
+    def save_diff(self, diff):
+        self._ensure()
+        atomic_json_dump(os.path.join(self.diff_dir, "latest.json"), diff, keep_bak=False)
+
+    def latest_diff(self):
+        return self._read(os.path.join(self.diff_dir, "latest.json"))
+
+    def reviewed_hash(self):
+        rec = self._read(self.review_path)
+        return (rec or {}).get("hash") or ""
+
+    def mark_reviewed(self, h):
+        os.makedirs(self.root, exist_ok=True)
+        atomic_json_dump(self.review_path, {"hash": h or "", "at": time.time()}, keep_bak=False)
+
+
+class TravelDiffEngine:
+    """对比两个规范化版本；只对唯一一对一变化合并为调整，其余分别列出。"""
+
+    @staticmethod
+    def _events(snapshot):
+        out = set()
+        for e in (snapshot or {}).get("events") or []:
+            try:
+                out.add((e["person_key"], e["event_date"], e["event_type"]))
+            except (KeyError, TypeError):
+                continue
+        return out
+
+    @staticmethod
+    def _combined_variants(prev, cur):
+        m = dict((prev or {}).get("name_variants") or {})
+        m.update((cur or {}).get("name_variants") or {})
+        return m
+
+    @staticmethod
+    def compare(previous, current):
+        var = TravelDiffEngine._combined_variants(previous, current)
+
+        def canon(k):
+            seen = set()
+            while k in var and var[k] != k and k not in seen:
+                seen.add(k)
+                k = var[k]
+            return k
+
+        pe = {(canon(k), d, t) for k, d, t in TravelDiffEngine._events(previous)}
+        ce = {(canon(k), d, t) for k, d, t in TravelDiffEngine._events(current)}
+        added, removed = sorted(ce - pe), sorted(pe - ce)
+
+        date_changed, type_changed = [], []
+        used_add, used_rem = set(), set()
+
+        by_pt_add, by_pt_rem = {}, {}
+        for k, d, t in added:
+            by_pt_add.setdefault((k, t), []).append(d)
+        for k, d, t in removed:
+            by_pt_rem.setdefault((k, t), []).append(d)
+        for pt, ds in sorted(by_pt_add.items()):
+            rs = by_pt_rem.get(pt) or []
+            if len(ds) == 1 and len(rs) == 1 and ds[0] != rs[0]:
+                date_changed.append({"person": pt[0], "event_type": pt[1],
+                                     "old_date": rs[0], "new_date": ds[0]})
+                used_add.add((pt[0], ds[0], pt[1]))
+                used_rem.add((pt[0], rs[0], pt[1]))
+
+        by_pd_add, by_pd_rem = {}, {}
+        for k, d, t in added:
+            if (k, d, t) not in used_add:
+                by_pd_add.setdefault((k, d), []).append(t)
+        for k, d, t in removed:
+            if (k, d, t) not in used_rem:
+                by_pd_rem.setdefault((k, d), []).append(t)
+        for pd, ts in sorted(by_pd_add.items()):
+            rs = by_pd_rem.get(pd) or []
+            if len(ts) == 1 and len(rs) == 1 and ts[0] != rs[0]:
+                type_changed.append({"person": pd[0], "date": pd[1],
+                                     "old_type": rs[0], "new_type": ts[0]})
+                used_add.add((pd[0], pd[1], ts[0]))
+                used_rem.add((pd[0], pd[1], rs[0]))
+
+        added = [{"person": k, "date": d, "event_type": t}
+                 for k, d, t in added if (k, d, t) not in used_add]
+        removed = [{"person": k, "date": d, "event_type": t}
+                   for k, d, t in removed if (k, d, t) not in used_rem]
+        same = not (added or removed or date_changed or type_changed)
+        parts = []
+        if added:
+            parts.append("新增%d项" % len(added))
+        if removed:
+            parts.append("未再出现%d项" % len(removed))
+        if date_changed:
+            parts.append("日期调整%d项" % len(date_changed))
+        if type_changed:
+            parts.append("类型变化%d项" % len(type_changed))
+        return {"added": added, "removed": removed, "date_changed": date_changed,
+                "type_changed": type_changed, "same": same,
+                "summary": "与上一版计划内容一致" if same else "、".join(parts), "at": time.time()}
+
+
+class CalendarIndex:
+    """date -> (离开名单, 到达名单)；一次构建，月历与名单复用。"""
+
+    def __init__(self, people=None):
+        self.by_date = {}
+        if people:
+            self.build(people)
+
+    def build(self, people):
+        self.by_date = {}
+        for nm, evs in (people or {}).items():
+            for d, k in evs:
+                slot = self.by_date.setdefault(d, [[], []])
+                slot[0 if k == "depart" else 1].append(nm)
+        for dep, arr in self.by_date.values():
+            dep.sort()
+            arr.sort()
+        return self
+
+    def events_on(self, day):
+        dep, arr = self.by_date.get(day, ([], []))
+        return list(dep), list(arr)
+
+    def month_counts(self, year, month):
+        return {day: (len(v[0]), len(v[1]))
+                for day, v in self.by_date.items()
+                if day.year == year and day.month == month}
 
 
 # ============================================================ 搜索 / 批量
@@ -1509,8 +1904,8 @@ TINT_PAGER = ACCENT            # 翻页按钮（最浅一档）
 TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
-APP_VERSION = "v5"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121011         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_VERSION = "v6"             # 显示在「关于」里，方便确认版本
+APP_BUILD = 2026121401         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -2287,6 +2682,14 @@ class FlatButton(tk.Canvas):
 
     def set_text(self, text):
         self.text = text
+        try:
+            self._draw()
+        except Exception:
+            pass
+
+    def set_fg(self, color):
+        """改文字色（选中标记等）。Canvas.config(fg=) 对这个自绘按钮无效，必须走这里。"""
+        self.fg = color
         try:
             self._draw()
         except Exception:
@@ -3078,6 +3481,42 @@ class SettingsWin(tk.Toplevel, RoundWin):
         thr.bind("<FocusOut>", lambda e: on_thr())
         thr.pack(side="right")
 
+        # v6 数据过期提醒阈值（0=关闭本项；基本格式校验不可关闭）
+        r = row()
+        tk.Label(r, text="数据过期提醒(天)", bg=BG, fg=TEXT, font=_font(FS["head"]), anchor="w").pack(side="left")
+        stale = ThemeSpin(r, from_=0, to=60, increment=1, width=5, bg=CARD, fg=TEXT,
+                          font=_font(FS["small"]))
+
+        def on_stale():
+            try:
+                pet.cfg["anomaly_stale_days"] = max(0, int(float(stale.get())))
+            except Exception:
+                return
+            pet.save_cfg()
+            try:
+                if getattr(pet.data, "people", None):
+                    pet._run_data_checks(pet.data)
+                    pet._update_check_badge()
+            except Exception:
+                pass
+        stale.delete(0, "end")
+        stale.insert(0, str(int(pet.cfg.get("anomaly_stale_days", 7))))
+        stale.config(command=on_stale)
+        stale.bind("<Return>", lambda e: on_stale())
+        stale.bind("<FocusOut>", lambda e: on_stale())
+        stale.pack(side="right")
+
+        # v6 版本对比开关（关闭后仍可正常加载和查询）
+        r = row()
+        tk.Label(r, text="出行计划版本对比", bg=BG, fg=TEXT, font=_font(FS["head"]), anchor="w").pack(side="left")
+        dv = tk.IntVar(value=1 if pet.cfg.get("travel_diff_enabled", True) else 0)
+
+        def on_diff():
+            pet.cfg["travel_diff_enabled"] = bool(dv.get())
+            pet.save_cfg()
+        tk.Checkbutton(r, variable=dv, command=on_diff, bg=BG, activebackground=BG,
+                       selectcolor=ACCENT_C, relief="flat", highlightthickness=0).pack(side="right")
+
         # 底部：检查更新（次按钮） / 完成（主按钮），同一行平行
         rb = tk.Frame(body, bg=BG)
         rb.pack(fill="x", padx=pad, pady=(px(16), px(6)))
@@ -3234,6 +3673,13 @@ class Pet(tk.Tk, RoundWin):
         self.W = int(clamp(self.cfg.get("win_w") or def_w, px(280), px(760)))
         self.cw = self.W - 2 * SHADOW - 2 * px(14)   # 内容区宽度（扣掉投影边距与内边距）
         self.data = TravelData()
+        self._no_data = False
+        self.diagnostics = []
+        self.diff_result = None
+        self._anomaly_hash = ""
+        self._anomaly_reviewed = False
+        self._baseline_toasted = False
+        self._snapshot_store = None
         self.book = NameBook(NAMES_JSON)
         apply_theme(self.cfg)          # 先把主题色/字号倍率设成配置里的值
         self.note_view = "today"       # 便签模块默认只显示今日待办；每次启动都从今日开始
@@ -3301,6 +3747,14 @@ class Pet(tk.Tk, RoundWin):
         "notes": [],                   # 便签 [{id,text,color}]
         "tasks": [],                   # 旧版待办（保留兼容）
         "countdowns": [],              # 倒计时 [{id,text,end_ts,fired}] end_ts=到期时间戳
+        # ---- v6 新增（全部 setdefault，旧配置不丢失） ----
+        "travel_view": "days",          # 出行模块视图：days 三日卡片 / calendar 月历
+        "calendar_last_month": "",      # 上次浏览月份 YYYY-MM
+        "travel_diff_enabled": True,    # 版本快照与差异对比
+        "travel_diff_retention": 30,    # 保留最近 N 个有效版本
+        "anomaly_stale_days": 7,        # 数据日期过旧阈值；0=关闭该项（基本校验不可关）
+        "capsule_show_data_alerts": True,
+        "capsule_show_plan_changes": True,
     }
 
     def load_cfg(self):
@@ -3701,6 +4155,20 @@ class Pet(tk.Tk, RoundWin):
                 occupied = view.winfo_y()
             except Exception:
                 occupied = 0
+            # 真正留给模块的垂直预算（搜索框等固定区已经扣掉）。预算或宽度变化
+            # 时先重建一次模块：卡片张数、便签/倒计时列表高度都按新预算算。其余
+            # 操作（勾选便签、翻页等）预算没变，不会重建，滚动/输入手感不受影响。
+            new_budget = max(px(120), body_h - occupied)
+            old_budget = getattr(self, "_layout_budget", None)
+            old_width = getattr(self, "_layout_width", None)
+            if (old_budget is None or old_width != self.W
+                    or abs(int(old_budget) - int(new_budget)) > 2):
+                self._layout_budget = new_budget
+                self._layout_width = self.W
+                self._rebuild_modules()
+                self._keep_scroll = keep
+                self.update_idletasks()
+            # 视口吃满 body 可用高度：模块内容随窗口自适应填满，不滚动、不留白。
             view.set_height(max(px(30), body_h - occupied))
             self.update_idletasks()
             # 视口已对齐 body 底、不再溢出，滚动域用真实内容高度即可：滚到底
@@ -3823,12 +4291,15 @@ class Pet(tk.Tk, RoundWin):
         # 正文区右键 -> 原菜单；设置走标题栏「设置」按钮
         self.body.bind("<Button-3>", self._menu)
 
-    def _make_day(self, parent, key, compact=False):
-        # outer 是卡片占的「槽位」：高度固定住，翻转时卡片本体收缩但下面的卡片不跟着动
+    def _make_day(self, parent, key, compact=False, gap_extra=0):
+        # outer 是卡片占的「槽位」：高度固定住，翻转时卡片本体收缩但下面的卡片不跟着动。
+        # 出行卡片一律保持 v5 原始高度（小模块 62px / 大模块 88px），不随窗口拉高而变高；
+        # 窗口变高时优先增加卡片数量，零头摊到卡片间距里（见 _build_travel_module），
+        # 既填满窗口，又不会把卡片本身拉高。
         slot = px(62) if compact else px(88)
         pad_bottom = px(5) if compact else px(8)
         outer = tk.Frame(parent, bg=BG, height=slot)
-        outer.pack(fill="x", pady=(0, pad_bottom))
+        outer.pack(fill="x", pady=(0, pad_bottom + max(0, int(gap_extra))))
         outer.pack_propagate(0)
         card = RoundCard(outer, radius=10, fill=CARD, bg=BG, width=self.cw, height=slot,
                          hover_outline="#B9CDF6", command=lambda: self.show_day_list(key))
@@ -4394,6 +4865,112 @@ class Pet(tk.Tk, RoundWin):
         if p:
             self.load_path(p)
 
+    # ------------------------------------------------ v6 数据成功加载统一入口
+    def _accept_loaded_data(self, data, announce=True):
+        """同步/异步/Outlook/拖放所有入口共用；诊断与比较失败都不阻断展示。"""
+        self._no_data = False
+        try:
+            self._run_data_checks(data, announce=announce)
+        except Exception as e:
+            _log("v6 data checks failed: %s" % e)
+            self.diagnostics = []
+            self.diff_result = None
+        self.data = data
+        self._apply_ignored()
+        self.auto_learn()
+        self._reset_search_box()
+        self._render()
+
+    def _run_data_checks(self, data, announce=True):
+        cfg = self.cfg
+        meta = getattr(data, "source_meta", {}) or {}
+        h = meta.get("semantic_hash", "") or ""
+        self.diagnostics = []
+        self.diff_result = None
+        self._anomaly_hash = h
+        self._anomaly_reviewed = False
+        store = TravelSnapshotStore(retention=cfg.get("travel_diff_retention", 30))
+        self._snapshot_store = store
+        try:
+            self.diagnostics = TravelValidator(
+                stale_days=cfg.get("anomaly_stale_days", 7),
+                abnormal_days=cfg.get("abnormal_leave_days", 60)).validate(data)
+        except Exception as e:
+            _log("validator failed: %s" % e)
+        try:
+            self._anomaly_reviewed = bool(h) and store.reviewed_hash() == h
+        except Exception:
+            pass
+        if not cfg.get("travel_diff_enabled", True):
+            self.diff_result = {"same": True, "summary": "", "added": [],
+                                "removed": [], "date_changed": [], "type_changed": []}
+            return
+
+        rowmap = {}
+        for e in getattr(data, "raw_events", []) or []:
+            rowmap.setdefault((e.get("person_key"), e.get("event_date"), e.get("event_type")),
+                              e.get("row_no"))
+        sid = time.strftime("%Y%m%d%H%M%S") + ("%06d" % int((time.time() % 1) * 1000000))
+        # 每次加载都把当前 Excel 原件归档一份：用户是同名覆盖式更新，
+        # 不趁现在留底，换表后上一版原件就再也调不出来了。
+        archived = store.archive_excel(meta.get("source_path", ""), sid)
+        snap = {
+            "schema_version": 1,
+            "snapshot_id": sid,
+            "captured_at": time.time(),
+            "source_file": meta.get("file_name", ""),
+            "source_mtime": meta.get("file_mtime", ""),
+            "filename_date": meta.get("filename_date", ""),
+            "semantic_hash": h,
+            "archived": archived,
+            "name_variants": meta.get("name_variants", {}),
+            "events": [{"person_key": k, "event_date": d.isoformat(),
+                        "event_type": t, "source_row": rowmap.get((k, d.isoformat(), t), "")}
+                       for k, evs in (data.people or {}).items() for d, t in evs],
+        }
+        empty = {"same": True, "summary": "", "added": [], "removed": [],
+                 "date_changed": [], "type_changed": []}
+        try:
+            prev = store.latest()
+            if prev is None:
+                store.append(snap)
+                self.diff_result = dict(empty, summary="已建立比较基线",
+                                        cur_file=snap.get("source_file", ""),
+                                        cur_archived=archived)
+                if not getattr(self, "_baseline_toasted", False):
+                    self._baseline_toasted = True
+                    self._toast("已建立比较基线，从下一次更新开始记录变化")
+                return
+            if prev.get("semantic_hash") == h:
+                self.diff_result = dict(empty, summary="与上一版计划内容一致",
+                                        prev_file=prev.get("source_file", ""),
+                                        cur_file=snap.get("source_file", ""),
+                                        prev_archived=prev.get("archived", ""),
+                                        cur_archived=archived)
+                return
+            diff = TravelDiffEngine.compare(prev, snap)
+            # 写清对比双方是哪两份 Excel + 归档路径，弹窗里可一键调出上一版原件
+            diff["prev_file"] = prev.get("source_file", "") or "上一份出行表"
+            diff["cur_file"] = snap.get("source_file", "") or "当前出行表"
+            diff["prev_archived"] = prev.get("archived", "") or ""
+            diff["cur_archived"] = archived
+            diff["prev_snapshot_id"] = prev.get("snapshot_id", "")
+            diff["cur_snapshot_id"] = snap.get("snapshot_id", "")
+            self.diff_result = diff
+            store.append(snap)
+            store.save_diff(diff)
+            if not diff["same"] and announce:
+                self._toast("出行计划已更新：%s" % diff["summary"])
+        except Exception as e:
+            _log("snapshot/diff failed: %s" % e)
+            self.diff_result = dict(empty, summary="本次版本未纳入对比历史")
+            if announce:
+                self._toast("本次版本未纳入对比历史")
+
+    def _diff_count(self):
+        d = getattr(self, "diff_result", None) or {}
+        return sum(len(d.get(k) or []) for k in ("added", "removed", "date_changed", "type_changed"))
+
     def refresh(self, force=False, async_=False):
         # 始终以脚本目录里「最新」的出行表为准：新拖进来的会自然胜出，
         # 不用死守上次记住的路径（否则放了新表也不切换）
@@ -4414,13 +4991,11 @@ class Pet(tk.Tk, RoundWin):
         if async_:
             self._load_async(path)
             return
-        if not self.data.load(path, self.book):
-            self._no_file(self.data.error)
+        d = TravelData()
+        if not d.load(path, self.book):
+            self._no_file(d.error)
             return
-        self._apply_ignored()
-        self.auto_learn()
-        self._reset_search_box()
-        self._render()
+        self._accept_loaded_data(d)
 
     # ------------------------------------------------ Outlook 取表（后台线程，失败一律静默）
     def _on_refresh(self, _e=None):
@@ -4509,14 +5084,14 @@ class Pet(tk.Tk, RoundWin):
         if not ok:
             self._no_file(err or "读取失败")
             return
-        self.data = d
-        self._apply_ignored()
-        self.auto_learn()
-        self._reset_search_box()
-        self._render()
-        self._toast("已更新：%s" % (self.data.file_name or os.path.basename(path)))
+        self._accept_loaded_data(d)
 
     def _no_file(self, msg=None):
+        self._no_data = True
+        self.diagnostics = []
+        self.diff_result = None
+        self._anomaly_reviewed = False
+        self._update_check_badge()
         if self.foot_file:
             self.foot_file.config(text=msg or "未找到出行计划表，可把 Excel 拖到窗口上")
         if self.foot_stat:
@@ -4531,12 +5106,12 @@ class Pet(tk.Tk, RoundWin):
         self.today = dt.date.today()
         base = self.today + dt.timedelta(days=getattr(self, "_day_offset", 0))
         labels = ("今天", "明天", "后天") if self._day_offset == 0 else None
-        for i, key in enumerate(("today", "t1", "t2")):
+        for i, key in enumerate(self._day_key_list(getattr(self, "_travel_big", True))):
             if key not in self.sections:
                 continue
             day = base + dt.timedelta(days=i)
             self._day_dates[key] = day
-            self._render_day(key, day, labels[i] if labels else None)
+            self._render_day(key, day, labels[i] if labels and i < len(labels) else None)
         try:
             ts = dt.datetime.fromtimestamp(self.data.mtime).strftime("%m-%d %H:%M")
         except Exception:
@@ -4561,6 +5136,7 @@ class Pet(tk.Tk, RoundWin):
             tip += "\n读取于 " + ts
         if self.foot_card:
             Tooltip(self.foot_card, tip)
+        self._update_check_badge()
         self._paint()
         self.do_search()
 
@@ -4758,6 +5334,7 @@ class Pet(tk.Tk, RoundWin):
         self._module_frames = {}
         order = [k for k in (self.cfg.get("module_order") or []) if k in self.MODULE_NAMES]
         self.module_order = order
+        self._layout_plan()             # 用当前窗口高度重算各模块目标高度
         for idx, key in enumerate(order):
             big = (idx == 0)
             mf = tk.Frame(f, bg=BG)
@@ -4834,14 +5411,198 @@ class Pet(tk.Tk, RoundWin):
         return "break"
 
     # ------------------------------------------------ 大/小模块：出行速览
+    # ------------------------------------------------ v6 月历视图（仅大模块）
+    def _init_calendar_month(self):
+        raw = self.cfg.get("calendar_last_month") or ""
+        try:
+            y, m = [int(x) for x in raw.split("-")[:2]]
+            if not (2000 <= y <= 2100 and 1 <= m <= 12):
+                raise ValueError
+        except Exception:
+            y, m = self.today.year, self.today.month
+        self._cal_year, self._cal_month = y, m
+
+    def _cal_shift(self, delta):
+        m, y = self._cal_month + delta, self._cal_year
+        if m < 1:
+            m, y = 12, y - 1
+        elif m > 12:
+            m, y = 1, y + 1
+        self._cal_year, self._cal_month = y, m
+        self.cfg["calendar_last_month"] = "%04d-%02d" % (y, m)
+        self.save_cfg()
+        self._draw_calendar()
+
+    def _cal_this_month(self):
+        self._cal_year, self._cal_month = self.today.year, self.today.month
+        self.cfg["calendar_last_month"] = "%04d-%02d" % (self._cal_year, self._cal_month)
+        self.save_cfg()
+        self._draw_calendar()
+
+    def set_travel_view(self, view, initial=False):
+        """三日卡片与月历互切；不新增模块、不改 today 和 _day_offset。"""
+        if not getattr(self, "_travel_big", True):
+            return
+        view = "calendar" if view == "calendar" else "days"
+        self._travel_view = view
+        if view != (self.cfg.get("travel_view") or "days"):
+            self.cfg["travel_view"] = view
+            self.save_cfg()
+        days = getattr(self, "_big_days_frame", None)
+        pg = getattr(self, "_big_pg", None)
+        cal = getattr(self, "_big_cal_holder", None)
+        tb = getattr(self, "_cal_toolbar", None)
+        src = getattr(self, "_big_source_frame", None)
+        before = {"before": src} if src is not None else {}
+        for wd in (days, pg, cal, tb):
+            if wd is not None:
+                try:
+                    wd.pack_forget()
+                except Exception:
+                    pass
+        if view == "days":
+            if days is not None:
+                days.pack(fill="x", **before)
+            if pg is not None:
+                pg.pack(fill="x", pady=(px(2), 0), **before)
+        else:
+            if not hasattr(self, "_cal_year"):
+                self._init_calendar_month()
+            if tb is not None:
+                tb.pack(fill="x", pady=(px(4), 0), **before)
+            if cal is not None:
+                cal.pack(fill="x", **before)
+            self._draw_calendar()
+        # 选中标记：选中项用实心主题色+白字并加粗，未选中用浅底深字。
+        # FlatButton 是自绘 Canvas，config(bg=...) 不会改圆角填充，必须走 set_colors/set_fg。
+        for btn, key in ((getattr(self, "btn_view_days", None), "days"),
+                         (getattr(self, "btn_view_cal", None), "calendar")):
+            if btn is None:
+                continue
+            on = (view == key)
+            try:
+                btn.set_colors(ACCENT_C if on else TINT_PAGER,
+                               ACCENT_C if on else TINT_PAGER_HOVER)
+                btn.set_fg("#FFFFFF" if on else ACCENT_C)
+                btn.font = _font(FS["small"], "bold" if on else "normal")
+                btn.set_text(btn.text)
+            except Exception:
+                pass
+        if not initial:
+            try:
+                self._fit()
+            except Exception:
+                pass
+
+    def _draw_calendar(self):
+        holder = getattr(self, "_big_cal_holder", None)
+        if holder is None or not hasattr(self, "_cal_year"):
+            return
+        for ch in list(holder.winfo_children()):
+            ch.destroy()
+        y, m = self._cal_year, self._cal_month
+        self.lbl_cal_month.config(text="%d年%d月" % (y, m))
+        first = dt.date(y, m, 1)
+        start = first - dt.timedelta(days=first.weekday())   # 周一为第一列
+        weeks = calendar.Calendar(firstweekday=0).monthdatescalendar(y, m)
+        # 月历格子比原来高一些，并随大模块多出的高度继续长高（每多一行窗口给一格补一点）
+        cell_h = px(34) + self._big_extra() // max(1, len(weeks))
+        head_h = px(18)
+        cv = tk.Canvas(holder, width=self.cw, height=head_h + len(weeks) * cell_h,
+                       bg=BG, highlightthickness=0)
+        cv.pack(fill="x")
+        col_w = self.cw / 7.0
+        for c, name in enumerate("一二三四五六日"):
+            cv.create_text((c + 0.5) * col_w, head_h / 2, text=name,
+                           fill=SUB, font=_font(FS["tiny"]))
+        try:
+            counts = CalendarIndex(self.data.people).month_counts(y, m)
+        except Exception:
+            counts = {}
+        self._cal_cells = []
+        for r, week in enumerate(weeks):
+            for c, day in enumerate(week):
+                x1, x2 = c * col_w + px(1), (c + 1) * col_w - px(1)
+                y1 = head_h + r * cell_h + px(1)
+                y2 = head_h + (r + 1) * cell_h - px(1)
+                inside = (day.year == y and day.month == m)
+                dep, arr = counts.get(day, (0, 0)) if inside else (0, 0)
+                cv.create_rectangle(x1, y1, x2, y2, fill=CARD if inside else BG,
+                                    outline=ACCENT_C if day == self.today else BORDER)
+                fg = ACCENT_C if day == self.today else (TEXT if inside else SUB)
+                cv.create_text(x1 + px(6), y1 + px(7), text=str(day.day),
+                               fill=fg, font=_font(FS["tiny"], "bold"), anchor="w")
+                if arr or dep:
+                    cv.create_oval(x1 + px(6), y2 - px(10), x1 + px(11), y2 - px(5),
+                                   fill=GREEN, outline="")
+                    cv.create_oval(x1 + px(14), y2 - px(10), x1 + px(19), y2 - px(5),
+                                   fill=ORANGE, outline="")
+                    cv.create_text(x2 - px(4), y2 - px(8),
+                                   text="%d/%d" % (arr, dep), fill=fg,
+                                   font=_font(FS["tiny"]), anchor="e")
+                self._cal_cells.append((day, (x1, y1, x2, y2)))
+        cv.bind("<Button-1>", self._on_cal_click)
+
+    def _on_cal_click(self, ev):
+        hit = None
+        for day, (x1, y1, x2, y2) in getattr(self, "_cal_cells", []):
+            if x1 <= ev.x <= x2 and y1 <= ev.y <= y2:
+                hit = day
+                break
+        if not hit:
+            return
+        if hit.year != self._cal_year or hit.month != self._cal_month:
+            self._cal_year, self._cal_month = hit.year, hit.month
+            self.cfg["calendar_last_month"] = "%04d-%02d" % (hit.year, hit.month)
+            self.save_cfg()
+            self._draw_calendar()
+        self.show_day_list(day=hit)
+
     def _build_travel_module(self, parent, big):
-        self._travel_big = big   # 大模块显示 3 天、翻页 ±3；小模块只有 1 天、翻页 ±1
+        self._travel_big = big   # 大模块按预算显示若干天（默认 3）；小模块 1 天、翻页 ±1
+        if big:
+            # v6：仅大模块提供「三日速览｜月历」切换；小模块保持原来的单日卡片。
+            vf = tk.Frame(parent, bg=BG)
+            vf.pack(fill="x")
+            bw = max(px(72), (self.cw - px(8)) // 2)
+            self.btn_view_days = FlatButton(
+                vf, "三日速览", command=lambda: self.set_travel_view("days"),
+                width=bw, height=px(20), bg=TINT_PAGER, hover=TINT_PAGER_HOVER,
+                fg=ACCENT_C, radius=px(7), surface=BG, font=_font(FS["small"]))
+            self.btn_view_days.pack(side="left")
+            self.btn_view_cal = FlatButton(
+                vf, "月历", command=lambda: self.set_travel_view("calendar"),
+                width=bw, height=px(20), bg=TINT_PAGER, hover=TINT_PAGER_HOVER,
+                fg=ACCENT_C, radius=px(7), surface=BG, font=_font(FS["small"]))
+            self.btn_view_cal.pack(side="left", padx=(px(8), 0))
+            mf = tk.Frame(parent, bg=BG)
+            self._cal_toolbar = mf
+            mini_opt = dict(width=px(30), height=px(20), bg=TINT_PAGER,
+                            hover=TINT_PAGER_HOVER, fg=ACCENT_C, radius=px(7),
+                            surface=BG, font=_font(FS["small"]))
+            FlatButton(mf, "◀", command=lambda: self._cal_shift(-1),
+                       **mini_opt).pack(side="left")
+            self.lbl_cal_month = tk.Label(mf, text="", bg=BG, fg=TEXT,
+                                          font=_font(FS["small"], "bold"))
+            self.lbl_cal_month.pack(side="left", padx=(px(6), px(6)))
+            FlatButton(mf, "▶", command=lambda: self._cal_shift(1),
+                       **mini_opt).pack(side="left")
+            FlatButton(mf, "回到本月", command=self._cal_this_month,
+                       width=px(66), height=px(20), bg=TINT_PAGER,
+                       hover=TINT_PAGER_HOVER, fg=ACCENT_C, radius=px(7),
+                       surface=BG, font=_font(FS["small"])).pack(side="right")
         df = tk.Frame(parent, bg=BG)
         df.pack(fill="x")
         self.days_frame = df
         self.sections = {}
-        for key in (("today", "t1", "t2") if big else ("today",)):
-            self.sections[key] = self._make_day(df, key, compact=not big)
+        day_count = self._travel_day_count(big)
+        # 卡片数取整后剩下的零头摊到卡片间距（不碰卡片高度），避免底部留大块空白。
+        leftover = (self._module_target("travel", big) - self._travel_fixed_h(big)
+                    - day_count * self._travel_card_unit(big))
+        self._travel_gap_extra = min(max(0, leftover // max(1, day_count)), px(8))
+        for key in self._day_key_list(big):
+            self.sections[key] = self._make_day(df, key, compact=not big,
+                                                gap_extra=self._travel_gap_extra)
 
         pg = tk.Frame(parent, bg=BG)
         pg.pack(fill="x", pady=(px(2), 0))
@@ -4860,23 +5621,43 @@ class Pet(tk.Tk, RoundWin):
         self.btn_down = FlatButton(pg, "未来 ▼", command=lambda: self._page(1),
                                    width=side_w, **btn_opt)
         self.btn_down.pack(side="right")
+        if big:
+            self._big_days_frame = df
+            self._big_pg = pg
+            self._big_cal_holder = tk.Frame(parent, bg=BG)
         self._make_source_card(parent, not big)   # 数据源跟着出行速览走
+        if big:
+            view = self.cfg.get("travel_view") or "days"
+            if view not in ("days", "calendar"):
+                view = "days"
+            self.set_travel_view(view, initial=True)
 
     def _make_source_card(self, parent, compact=False):
         foot = tk.Frame(parent, bg=BG)
         foot.pack(fill="x")
+        if not compact:
+            self._big_source_frame = foot
         h = px(40) if compact else px(48)
         fc = RoundCard(foot, radius=10, fill=TINT_FOOT, outline=TINT_FOOT_BD,
                        bg=BG, width=self.cw, height=h)
         fc.pack(fill="x")
         y1, y2 = (px(4), px(21)) if compact else (px(7), px(25))
+        bw = px(78) if not compact else 0
         self.foot_file = tk.Label(fc, text="", bg=TINT_FOOT, fg="#3C4A5C",
                                   font=_font(FS["small"]), anchor="w")
-        self.foot_file.place(x=px(12), y=y1, width=self.cw - px(24), height=px(16))
+        self.foot_file.place(x=px(12), y=y1, width=self.cw - px(24) - bw, height=px(16))
         self.foot_stat = tk.Label(fc, text="", bg=TINT_FOOT, fg="#4A5C73",
                                   font=_font(FS["small"], "bold"), anchor="w")
         self.foot_stat.place(x=px(12), y=y2, width=self.cw - px(24), height=px(16))
         self.foot_card = fc
+        # v6：大模块数据源卡片右侧的检查状态入口（小模块空间窄，不放按钮）
+        self._check_btn = None
+        if not compact:
+            self._check_btn = FlatButton(
+                fc, "数据检查", command=self._show_anomalies,
+                width=bw, height=px(16), bg=TINT_PAGER, hover=TINT_PAGER_HOVER,
+                fg=SUB, radius=px(7), surface=TINT_FOOT, font=_font(FS["small"]))
+            self._check_btn.place(x=max(px(6), self.cw - px(12) - bw), y=y1)
         for wd in (fc, self.foot_file, self.foot_stat):
             wd.bind("<Button-3>", self._source_menu)
             wd.bind("<Button-1>", self._source_menu)
@@ -4884,17 +5665,149 @@ class Pet(tk.Tk, RoundWin):
     # ------------------------------------------------ 大/小模块：便签（Windows Sticky Notes 风格）
     NOTE_COLORS = ("#FFF3B0", "#FFE0E0", "#DFF3E4", "#E3EFFF", "#F3E3FF")
 
-    def _list_extra(self):
-        """窗口比默认高度高出的部分，平分给便签/倒计时滚动区，让变高后能多显示内容。
+    def _big_base_h(self):
+        """大模块内容区默认高度基准 = 三日速览三张卡片的区域，所有大模块统一按它。"""
+        return px(88) * 3 + px(8) * 3
 
-        拖拽中 self.H 已随几何实时更新，松手重排时读到的是最终高度；首次构建
-        还没有 self.H 时按默认高度算，增量为 0，不改变原有行为。
+    # -------------------------------- 高度预算（大/小模块一起自适应）
+    # 用户要的是「窗口里所有模块都能看到、尽量不滚动、也别留大片空白」。
+    # 卡片高度必须保持 v5（小 62 / 大 88），大模块出行速览至少三日；
+    # 所以窗口大就多塞卡片/拉长列表，窗口小优先压缩小模块的便签/倒计时列表。
+    def _travel_card_unit(self, big):
+        return (px(88) + px(8)) if big else (px(62) + px(5))
+
+    def _travel_fixed_h(self, big):
+        """出行模块除卡片外的固定高度：模块头 + 视图切换 + 翻页 + 数据源。"""
+        h = px(20) + px(6) + (px(20) + px(2)) + (px(48) if big else px(40))
+        if big:
+            h += px(20)                              # 三日速览 / 月历切换行
+        return h
+
+    def _list_fixed_h(self, key):
+        """便签/倒计时除列表外的固定高度：模块头 + 新建/页签行 + 模块间距。"""
+        if key == "memo":
+            return px(20) + px(22) + px(6)
+        return px(20) + px(20) + px(6)
+
+    def _list_pref_h(self, key, big):
+        if key == "memo":
+            return self._big_base_h() if big else px(180)
+        return self._big_base_h() if big else px(150)
+
+    def _list_min_h(self, key, big=False):
+        """极端小窗口下的最小列表高度：至少容得下一条内容/空状态按钮。
+
+        大模块保留正常下限；小模块（便签/倒计时）可以砍到只留一行的高度，
+        把空间让给必须保持三日的大模块出行速览。
         """
-        cur = getattr(self, "H", None) or px(430)
-        extra = max(0, cur - px(430))
-        n = sum(1 for k in (getattr(self, "module_order", None) or [])
-                if k in ("memo", "alarm"))
-        return extra // max(1, n)
+        if big:
+            return px(44) if key == "memo" else px(36)
+        return px(30)
+
+    def _module_pref_h(self, key, big):
+        """模块「默认」高度：出行=三日卡，便签/倒计时=三日卡大小的列表。"""
+        if key == "travel":
+            return self._travel_fixed_h(big) + self._travel_card_unit(big) * (3 if big else 1)
+        return self._list_fixed_h(key) + self._list_pref_h(key, big)
+
+    def _module_min_h(self, key, big):
+        """模块可压缩到的最小高度；大模块出行速览始终保持三日卡片。"""
+        if key == "travel":
+            n = 3 if big else 1           # 三日速览是最低配置，不能再减卡片
+            return self._travel_fixed_h(big) + self._travel_card_unit(big) * n
+        return self._list_fixed_h(key) + self._list_min_h(key, big)
+
+    def _layout_plan(self):
+        """按当前可用高度给每个模块分配目标高度，优先保持默认尺寸。
+
+        预算由 _fit() 按真实 body 高度写入 _layout_budget；首次构建还没有预算时，
+        按全默认高度排。窗口比默认小：按可压缩比例收缩；窗口比默认大：平均分摊
+        增量。整数余数给小数部分最大的模块，保证各模块高度相加贴近可用高度。
+        """
+        order = [k for k in (getattr(self, "module_order", None) or []) if k in self.MODULE_NAMES]
+        self._module_targets = {}
+        if not order:
+            return
+        prefs, mins = [], []
+        for idx, key in enumerate(order):
+            big = (idx == 0)
+            prefs.append(self._module_pref_h(key, big))
+            mins.append(self._module_min_h(key, big))
+        budget = getattr(self, "_layout_budget", None)
+        if budget is None:
+            targets = list(prefs)
+        else:
+            total_pref, total_min = sum(prefs), sum(mins)
+            budget = max(total_min, int(budget)) if budget < total_min else int(budget)
+            if budget >= total_pref:
+                delta = budget - total_pref
+                parts = [delta / len(order)] * len(order)
+            else:
+                delta = total_pref - budget
+                caps = [max(0, prefs[i] - mins[i]) for i in range(len(order))]
+                total_cap = sum(caps)
+                parts = [(caps[i] * delta / total_cap) if total_cap else 0
+                         for i in range(len(order))]
+            base = [int(x) for x in parts]
+            rem = delta - sum(base)
+            for i in sorted(range(len(order)), key=lambda j: parts[j] - base[j], reverse=True)[:rem]:
+                base[i] += 1
+            if budget >= total_pref:
+                targets = [prefs[i] + base[i] for i in range(len(order))]
+            else:
+                targets = [prefs[i] - base[i] for i in range(len(order))]
+        self._module_targets = {key: targets[i] for i, key in enumerate(order)}
+
+    def _module_target(self, key, big):
+        """取模块分配到的目标高度；没有预算时回落到默认高度。"""
+        val = (getattr(self, "_module_targets", None) or {}).get(key)
+        return int(val) if val else self._module_pref_h(key, big)
+
+    def _win_extra(self):
+        """兼容旧调用：窗口高度相对默认布局多出的总高度。"""
+        budget = getattr(self, "_layout_budget", None)
+        if budget is None:
+            return 0
+        order = [k for k in (getattr(self, "module_order", None) or []) if k in self.MODULE_NAMES]
+        total_pref = sum(self._module_pref_h(k, i == 0) for i, k in enumerate(order))
+        return max(0, int(budget) - total_pref)
+
+    def _module_extra(self):
+        """兼容旧调用：单个模块从默认高度分到的增量。"""
+        n = len(getattr(self, "module_order", None) or [])
+        return self._win_extra() // max(1, n)
+
+    def _big_extra(self):
+        """大模块（月历）相对默认高度多出的份额，只取大模块自己的预算。"""
+        order = [k for k in (getattr(self, "module_order", None) or []) if k in self.MODULE_NAMES]
+        if not order:
+            return 0
+        key = order[0]
+        return max(0, self._module_target(key, True) - self._module_pref_h(key, True))
+
+    def _list_extra(self, big=False):
+        """兼容旧调用：大/小模块都按同一份预算处理。"""
+        return self._module_extra()
+
+    def _travel_day_count(self, big):
+        """出行速览要显示的日期卡张数；卡片本身始终维持 v5 高度。
+
+        大模块默认 3 张且最少 3 张，窗口宽裕时加第 4/5 张（上限 9）；
+        小模块固定 1 张、逐日翻页。张数只由分配给出行模块的目标高度决定。
+        """
+        if not big:
+            return 1
+        target = self._module_target("travel", True)
+        avail = target - self._travel_fixed_h(True)
+        n = avail // max(1, self._travel_card_unit(True))
+        return int(max(3, min(n, 9)))
+
+    def _day_key_list(self, big=None):
+        """按当前卡片张数给出日期卡的 key 列表：today / t1 / t2 / t3 ..."""
+        if big is None:
+            big = getattr(self, "_travel_big", True)
+        n = self._travel_day_count(big)
+        return ["today"] + ["t%d" % i for i in range(1, n)]
 
     def _notes_scroll(self, parent, big):
         # 新建 + 两个页签 + 张数统计压在同一行，省下一整行垂直空间。
@@ -4939,13 +5852,31 @@ class Pet(tk.Tk, RoundWin):
         sc.pack(fill="x")
         for n in shown:
             self._render_note(sc.inner, n, big)
+        # 空状态引导：大模块把分配到的高度填满，空白里给出灰字提示 / 新建按钮，
+        # 既避免大片死白，也告诉用户下一步能做什么。小模块只占一小段，保持紧凑。
+        cap = max(self._list_min_h("memo", big),
+                  self._module_target("memo", big) - self._list_fixed_h("memo"))
+        if not shown:
+            emp_h = min(cap, max(px(34), cap - px(10)))
+            emp = tk.Frame(sc.inner, bg=BG, height=emp_h)
+            emp.pack(fill="x")
+            emp.pack_propagate(False)
+            if getattr(self, "note_view", "today") == "all":
+                FlatButton(emp, "＋ 新建待办便签", command=self._add_note,
+                           width=px(140),
+                           height=min(px(28), max(px(20), emp_h - px(2))),
+                           bg=TINT_PAGER, hover=TINT_PAGER_HOVER, fg=ACCENT_C,
+                           radius=px(9), surface=BG,
+                           font=_font(FS["body"])).pack(expand=True)
+            else:
+                tk.Label(emp, text="今日还没有待办哦", bg=BG, fg=SUB,
+                         font=_font(FS["body"])).pack(expand=True)
         sc.bind_wheel()
         sc.update_idletasks()
         content = sc.measure_content()
-        # 小模块视口给到能看 3~4 张的高度，配合醒目的滚动条，能看出"模块自己能滚"；
-        # 整体页面滚动仍保留，两层各管各的（鼠标在便签上滚列表、在别处滚整页）。
-        cap = (px(260) if big else px(180)) + self._list_extra()
-        h = max(px(38), min(content, cap))
+        # 视口高度取内容实际高度（上限 cap）：有内容就按内容撑、超出在模块内滚；
+        # 空状态那一段本身已经按 cap 撑开，所以大模块会填满分配到的空间、不留白。
+        h = max(px(24), min(content, cap))
         sc.set_height(h)
         try:
             sc.cv.configure(scrollregion=(0, 0, sc._sw - sc._bar_w, content))
@@ -5381,13 +6312,15 @@ class Pet(tk.Tk, RoundWin):
         return "%02d : %02d" % (sec // 60, sec % 60)
 
     def _build_alarm_module(self, parent, big):
+        cds = self.cfg.get("countdowns") or []
         head = tk.Frame(parent, bg=BG)
         head.pack(fill="x")
-        FlatButton(head, "＋ 新建倒计时", command=lambda: self._edit_countdown(None),
-                   width=px(98), height=px(20), bg=TINT_PAGER, hover=TINT_PAGER_HOVER,
-                   fg=ACCENT_C, radius=px(7), surface=BG,
-                   font=_font(FS["small"])).pack(side="left")
-        cds = self.cfg.get("countdowns") or []
+        # 小模块空白时中间已经有「新建倒计时」按钮，左上角不再重复放一个。
+        if big or cds:
+            FlatButton(head, "＋ 新建倒计时", command=lambda: self._edit_countdown(None),
+                       width=px(98), height=px(20), bg=TINT_PAGER,
+                       hover=TINT_PAGER_HOVER, fg=ACCENT_C, radius=px(7),
+                       surface=BG, font=_font(FS["small"])).pack(side="left")
         running = len([c for c in cds if not c.get("fired") and self._countdown_left(c) > 0])
         tk.Label(head, text="%d 进行中" % running, bg=BG, fg=SUB,
                  font=_font(FS["small"]), anchor="e").pack(side="right")
@@ -5396,11 +6329,23 @@ class Pet(tk.Tk, RoundWin):
         self._cd_labels = {}
         for c in cds:
             self._render_countdown(sc.inner, c, big)
+        cap = max(self._list_min_h("alarm", big),
+                  self._module_target("alarm", big) - self._list_fixed_h("alarm"))
+        # 空状态引导：大模块填满分配到的高度、放一个新建按钮，避免大片死白。
+        if not cds:
+            emp_h = min(cap, max(px(34), cap - px(10)))
+            emp = tk.Frame(sc.inner, bg=BG, height=emp_h)
+            emp.pack(fill="x")
+            emp.pack_propagate(False)
+            FlatButton(emp, "＋ 新建倒计时", command=lambda: self._edit_countdown(None),
+                       width=px(140), height=min(px(28), max(px(20), emp_h - px(2))),
+                       bg=TINT_PAGER, hover=TINT_PAGER_HOVER, fg=ACCENT_C,
+                       radius=px(9), surface=BG,
+                       font=_font(FS["body"])).pack(expand=True)
         sc.bind_wheel()
         sc.update_idletasks()
         content = sc.measure_content()
-        cap = (px(250) if big else px(150)) + self._list_extra()
-        h = max(px(36), min(content, cap))
+        h = max(px(24), min(content, cap))
         sc.set_height(h)
         try:
             sc.cv.configure(scrollregion=(0, 0, sc._sw - sc._bar_w, content))
@@ -6036,20 +6981,26 @@ class Pet(tk.Tk, RoundWin):
         cv.create_window(PW // 2, px(103), window=close)
         w.after(20000, lambda: w.destroy() if w.winfo_exists() else None)
 
+    def _flip_duration(self):
+        """翻牌整段时长：最后一张卡的启动延迟 + 单卡动画时长，留点余量。"""
+        n = max(1, len(self._day_key_list(getattr(self, "_travel_big", True))))
+        return 260 + (n - 1) * 70 + 60
+
     def _page(self, direction):
-        """上下翻页：大模块一次平移 3 天（三张卡整块翻），小模块只有一张卡、逐日翻 1 天。带自上而下依次翻牌动画。"""
+        """上下翻页：大模块一次平移「当前卡片张数」天（整块翻），小模块只有一张卡、逐日翻 1 天。带自上而下依次翻牌动画。"""
         if getattr(self, "_paging", False):
             return
         self._paging = True
-        # 小模块只有一张卡：翻 3 天等于跳着看（今天→3天后），体验像翻页失灵；
-        # 改成一次 1 天，逐日看过去/未来。大模块三张卡仍整块翻 3 天。
-        step = 1 if not getattr(self, "_travel_big", True) else 3
+        # 小模块只有一张卡：翻多天等于跳着看（今天→3天后），体验像翻页失灵；
+        # 改成一次 1 天，逐日看过去/未来。大模块按当前显示张数整块翻。
+        big = getattr(self, "_travel_big", True)
+        step = 1 if not big else self._travel_day_count(True)
         self._day_offset = getattr(self, "_day_offset", 0) + direction * step
         self._flip_cards()          # 翻牌过程中逐张把内容换成新日期
-        self.after(430, lambda: setattr(self, "_paging", False))   # 覆盖整段翻转（260+70×2）
+        self.after(self._flip_duration(), lambda: setattr(self, "_paging", False))
 
     def _go_today(self):
-        """回到今天：不重建界面，直接把三张卡片翻回今天/明天/后天。"""
+        """回到今天：不重建界面，直接把各张卡片翻回今天/明天/后天/……。"""
         if getattr(self, "_paging", False):
             return
         if getattr(self, "_day_offset", 0) == 0:
@@ -6057,7 +7008,7 @@ class Pet(tk.Tk, RoundWin):
         self._paging = True
         self._day_offset = 0
         self._flip_cards()
-        self.after(430, lambda: setattr(self, "_paging", False))
+        self.after(self._flip_duration(), lambda: setattr(self, "_paging", False))
 
     def _flip_cards(self):
         """三张卡片自上而下依次「绕水平中轴翻转」——翻的是**卡片本体**。
@@ -6074,7 +7025,8 @@ class Pet(tk.Tk, RoundWin):
         off = getattr(self, "_day_offset", 0)
         base = dt.date.today() + dt.timedelta(days=off)
         labels = ("今天", "明天", "后天") if off == 0 else None
-        keys = [k for k in ("today", "t1", "t2") if k in self.sections]
+        keys = [k for k in self._day_key_list(getattr(self, "_travel_big", True))
+                if k in self.sections]
 
         def flip_card(i):
             if i >= len(keys):
@@ -6727,6 +7679,225 @@ class Pet(tk.Tk, RoundWin):
         e.bind("<Escape>", lambda _e: self.do_search())
         e.bind("<FocusOut>", lambda _e: self.after(150, done))
 
+    # ------------------------------------------------ v6 数据检查 / 版本差异弹窗
+    def _update_check_badge(self):
+        btn = getattr(self, "_check_btn", None)
+        if not btn:
+            return
+        try:
+            if not btn.winfo_exists():
+                return
+        except Exception:
+            return
+        diags = getattr(self, "diagnostics", []) or []
+        actionable = [d for d in diags if d.get("level") in ("high", "medium", "low")]
+        n = len(actionable)
+        # 按钮文字固定「数据检查」（用户口径），只用颜色提示有无需核对项；胶囊不再挂红点
+        text = "数据检查"
+        if not actionable:
+            fg, tip = SUB, ("当前导入表未发现需要核对的问题" if not diags
+                            else "仅有数据日期提示，点开查看")
+        elif getattr(self, "_anomaly_reviewed", False):
+            fg, tip = SUB, "有%d项需核对，已标记查看；数据变化后会重新提醒" % n
+        else:
+            rank = {"high": 0, "medium": 1, "low": 2}
+            lv = min((x.get("level") for x in actionable), key=lambda x: rank.get(x, 9))
+            fg = {"high": "#C0392B", "medium": ORANGE, "low": SUB}.get(lv, SUB)
+            tip = "有%d项需核对；点开逐项查看原因、人员和来源行" % n
+        try:
+            btn.set_text(text)
+            btn.fg = fg
+            btn._draw()
+            Tooltip(btn, tip)
+        except Exception:
+            pass
+        try:
+            if self.mini and self.mini.winfo_exists():
+                self.mini._paint()
+        except Exception:
+            pass
+
+    def _diag_color(self, level):
+        return {"high": "#C0392B", "medium": ORANGE,
+                "low": SUB, "info": SUB}.get(level, SUB)
+
+    def _show_anomalies(self, _e=None):
+        diags = getattr(self, "diagnostics", []) or []
+        w = self._open_popup("数据检查", px(430), px(360))
+        counts = {}
+        for d in diags:
+            lv = d.get("level") or "info"
+            counts[lv] = counts.get(lv, 0) + 1
+        summary = "共 %d 项" % len(diags)
+        if counts:
+            summary += "　" + "｜".join("%s %d" % (DIAG_LEVEL_CN.get(k, k), counts[k])
+                                      for k in DIAG_LEVELS if k in counts)
+        tk.Label(w.body, text=summary, bg=BG, fg=TEXT,
+                 font=_font(FS["body"], "bold"), anchor="w").pack(fill="x", padx=px(12), pady=(px(6), px(2)))
+        tk.Label(w.body, text="检查基于当前导入表；表中未出现某人某条记录，不等于计划已取消。",
+                 bg=BG, fg=SUB, font=_font(FS["small"]), anchor="w",
+                 wraplength=px(392)).pack(fill="x", padx=px(12), pady=(0, px(4)))
+        sc = ScrollBody(w.body, px(396), px(190), BG)
+        sc.pack(fill="x", padx=px(8), pady=px(2))
+        cats = ("日期异常", "重复记录", "同日冲突", "数据日期", "其他提示")
+        for cat in cats:
+            items = [d for d in diags if d.get("category") == cat]
+            if not items:
+                continue
+            tk.Label(sc.inner, text="%s（%d）" % (cat, len(items)), bg=BG, fg=TEXT,
+                     font=_font(FS["body"], "bold"), anchor="w").pack(fill="x", pady=(px(6), px(2)))
+            for d in items:
+                line = "[%s] %s" % (DIAG_LEVEL_CN.get(d.get("level"), ""), d.get("desc", ""))
+                tk.Label(sc.inner, text=line, bg=BG, fg=self._diag_color(d.get("level")),
+                         font=_font(FS["small"]), anchor="w", wraplength=px(384),
+                         justify="left").pack(fill="x")
+                if d.get("action"):
+                    tk.Label(sc.inner, text="建议：%s" % d["action"], bg=BG, fg=SUB,
+                             font=_font(FS["small"]), anchor="w", wraplength=px(384),
+                             justify="left").pack(fill="x", padx=px(10))
+        if not diags:
+            tk.Label(sc.inner, text="检查正常，未发现需要核对的问题。", bg=BG, fg=GREEN,
+                     font=_font(FS["body"]), anchor="w").pack(fill="x", pady=px(10))
+        sc.bind_wheel()
+        w.update_idletasks()
+        sc.set_height(max(px(70), min(sc.measure_content(), px(240))))
+        bar = tk.Frame(w.body, bg=BG)
+        bar.pack(fill="x", padx=px(12), pady=(px(6), px(4)))
+        FlatButton(bar, "标记已查看", command=self._mark_anomalies_reviewed,
+                   width=px(96), height=px(24), bg=TINT_PAGER, hover=TINT_PAGER_HOVER,
+                   fg=ACCENT_C, radius=px(8), surface=BG,
+                   font=_font(FS["small"])).pack(side="left")
+        FlatButton(bar, "重新检查", command=self._recheck_anomalies,
+                   width=px(86), height=px(24), bg=TINT_PAGER, hover=TINT_PAGER_HOVER,
+                   fg=ACCENT_C, radius=px(8), surface=BG,
+                   font=_font(FS["small"])).pack(side="left", padx=(px(8), 0))
+        w.fit_to(pad=px(16))
+
+    def _mark_anomalies_reviewed(self):
+        try:
+            store = getattr(self, "_snapshot_store", None)
+            if store:
+                store.mark_reviewed(getattr(self, "_anomaly_hash", ""))
+            self._anomaly_reviewed = True
+            self._update_check_badge()
+        except Exception as e:
+            _log("mark reviewed failed: %s" % e)
+            self._toast("标记已查看失败")
+        try:
+            if self._popup and self._popup.winfo_exists():
+                self._popup.destroy()
+        except Exception:
+            pass
+
+    def _recheck_anomalies(self):
+        try:
+            self._run_data_checks(self.data)
+            self._update_check_badge()
+            self._show_anomalies()
+        except Exception as e:
+            _log("recheck failed: %s" % e)
+            self._toast("重新检查失败")
+
+    def _diff_label(self, item, kind):
+        person = item.get("person", "")
+        cn = self.book.get(person) if person else ""
+        who = ("%s（%s）" % (cn, person)) if cn and cn != person else (cn or person)
+        typ = "到达" if item.get("event_type") == "arrive" else "离开"
+        if kind == "added":
+            return "新增计划：%s，%s %s" % (who, item.get("date", ""), typ)
+        if kind == "removed":
+            return "本版未再出现：%s，%s %s（需核对，不代表取消）" % (who, item.get("date", ""), typ)
+        if kind == "date_changed":
+            ot = "到达" if item.get("event_type") == "arrive" else "离开"
+            return "日期调整：%s %s由 %s 调整为 %s" % (
+                who, ot, item.get("old_date", ""), item.get("new_date", ""))
+        if kind == "type_changed":
+            ot = "离开" if item.get("old_type") == "depart" else "到达"
+            nt = "到达" if item.get("new_type") == "arrive" else "离开"
+            return "事件类型变化：%s，%s 由%s调整为%s" % (
+                who, item.get("date", ""), ot, nt)
+        return str(item)
+
+    def _show_latest_diff(self, _e=None):
+        store = getattr(self, "_snapshot_store", None)
+        diff = getattr(self, "diff_result", None) or (store.latest_diff() if store else None) or {}
+        w = self._open_popup("出行计划变更", px(440), px(360))
+        meta = getattr(self.data, "source_meta", {}) or {}
+        prev_name = diff.get("prev_file") or "上一份出行表"
+        cur_name = diff.get("cur_file") or meta.get("file_name") or "当前出行表"
+        # 上一版 / 当前各占一行，写清是拿哪两份 Excel 在比
+        info = tk.Frame(w.body, bg=BG)
+        info.pack(fill="x", padx=px(12), pady=(px(6), px(2)))
+        tk.Label(info, text="上一版：%s" % prev_name, bg=BG, fg=SUB,
+                 font=_font(FS["small"]), anchor="w", wraplength=px(408)).pack(fill="x")
+        tk.Label(info, text="当前：%s" % cur_name, bg=BG, fg=TEXT,
+                 font=_font(FS["small"], "bold"), anchor="w", wraplength=px(408)).pack(fill="x")
+        prev_arch = diff.get("prev_archived") or ""
+
+        def _open_prev():
+            if prev_arch and os.path.isfile(prev_arch):
+                try:
+                    os.startfile(prev_arch)
+                except Exception:
+                    try:
+                        subprocess.Popen(["explorer", "/select,", prev_arch])
+                    except Exception:
+                        pass
+            else:
+                self._toast("上一版原件未归档（旧快照），无法调出")
+
+        btns = tk.Frame(w.body, bg=BG)
+        btns.pack(fill="x", padx=px(12), pady=(0, px(4)))
+        FlatButton(btns, "打开上一版 Excel", command=_open_prev,
+                   width=px(130), height=px(24), bg=TINT_PAGER, hover=TINT_PAGER_HOVER,
+                   fg=ACCENT_C, radius=px(8), surface=BG,
+                   font=_font(FS["small"])).pack(side="left")
+        if prev_arch and os.path.isfile(prev_arch):
+            tk.Label(btns, text=os.path.basename(prev_arch), bg=BG, fg=SUB,
+                     font=_font(FS["tiny"]), anchor="w").pack(side="left", padx=(px(8), 0))
+        tk.Label(w.body, text=diff.get("summary") or "暂无变更记录", bg=BG, fg=SUB,
+                 font=_font(FS["small"]), anchor="w").pack(fill="x", padx=px(12), pady=(0, px(4)))
+        filt = tk.Frame(w.body, bg=BG)
+        filt.pack(fill="x", padx=px(10))
+        holder = tk.Frame(w.body, bg=BG)
+        holder.pack(fill="x", padx=px(8), pady=px(4))
+        kinds = (("全部", None), ("新增", "added"), ("未再出现", "removed"),
+                 ("调整", "date_changed"), ("类型", "type_changed"))
+        self._diff_filter = getattr(self, "_diff_filter", None)
+
+        def draw():
+            for ch in list(holder.winfo_children()):
+                ch.destroy()
+            sc = ScrollBody(holder, px(400), px(180), BG)
+            sc.pack(fill="x")
+            shown = []
+            for k in ("added", "removed", "date_changed", "type_changed"):
+                if self._diff_filter and self._diff_filter != k:
+                    continue
+                for item in (diff.get(k) or []):
+                    shown.append((k, item))
+            if not shown:
+                tk.Label(sc.inner, text="无符合条件的变更", bg=BG, fg=SUB,
+                         font=_font(FS["body"]), anchor="w").pack(fill="x", pady=px(8))
+            for k, item in shown:
+                tk.Label(sc.inner, text=self._diff_label(item, k), bg=BG,
+                         fg=GREEN if k == "added" else (ORANGE if k == "removed" else TEXT),
+                         font=_font(FS["small"]), anchor="w", wraplength=px(388),
+                         justify="left").pack(fill="x", pady=px(2))
+            sc.bind_wheel()
+            holder.update_idletasks()
+            sc.set_height(max(px(60), min(sc.measure_content(), px(230))))
+
+        for label, key in kinds:
+            on = self._diff_filter == key
+            FlatButton(filt, label, command=lambda k=key: (setattr(self, "_diff_filter", k), draw()),
+                       width=px(60), height=px(22), bg=ACCENT_C if on else TINT_PAGER,
+                       hover=ACCENT_C if on else TINT_PAGER_HOVER,
+                       fg="#FFFFFF" if on else ACCENT_C, radius=px(7), surface=BG,
+                       font=_font(FS["small"])).pack(side="left", padx=(0, px(4)))
+        draw()
+        w.fit_to(pad=px(16))
+
     def _open_popup(self, title, w, h):
         """左侧弹窗同一时刻只留一个：开新的先收掉旧的，避免层层叠叠。"""
         if self._popup and self._popup.winfo_exists():
@@ -6738,13 +7909,16 @@ class Pet(tk.Tk, RoundWin):
         return self._popup
 
     # ------------------------------------------------ 当天完整名单
-    def show_day_list(self, key):
-        day = self._day_dates.get(key)
+    def show_day_list(self, key=None, day=None):
+        """原有按卡片 key 调用不变；v6 月历可直接传任意 date。"""
+        if day is None:
+            day = self._day_dates.get(key) if key else None
         if not day:
             return
         dep, arr = self.data.events_on(day)
-        label = {"today": "今天", "t1": "明天", "t2": "后天"}.get(key, "")
-        title = "%s %s 周%s" % (label, day.strftime("%m-%d"), WEEK_CN[day.weekday()])
+        label = ({"today": "今天", "t1": "明天", "t2": "后天"}.get(key, "") if key else "")
+        title = ("%s %s 周%s" % (label, day.strftime("%m-%d"), WEEK_CN[day.weekday()])
+                 if label else "%s 周%s" % (day.strftime("%Y-%m-%d"), WEEK_CN[day.weekday()]))
         w = self._open_popup(title, px(400), px(320))
         sc = ScrollBody(w.body, px(376), px(160), BG)
         # fill="x" 即可：高度由 set_height 决定，避免 expand=True 把框架撑得比 canvas 大导致视觉截断。
@@ -6761,6 +7935,37 @@ class Pet(tk.Tk, RoundWin):
 
         group("到达", arr, GREEN)
         group("休假", dep, ORANGE)
+
+        # 月历/日卡联动：同一天要做的便签待办。用 _note_due_today 判定（周重复、日期锚点
+        # 都复用同一套规则）；已完成的也列出并打勾，方便回看当天工作安排。
+        due_notes = []
+        for n in (self.cfg.get("notes") or []):
+            if not str(n.get("text") or "").strip():
+                continue
+            probe = dict(n)
+            probe["done"] = False       # 到期判定不受完成状态影响，完成状态只反映在展示上
+            if self._note_due_today(probe, day):
+                due_notes.append(n)
+        tk.Label(sc.inner, text="当天待办 %d 项" % len(due_notes), bg=BG, fg=ACCENT_C,
+                 font=_font(FS["body"], "bold"), anchor="w").pack(fill="x", pady=(px(8), px(2)))
+        if not due_notes:
+            tk.Label(sc.inner, text="—", bg=BG, fg=SUB,
+                     font=_font(FS["body"]), anchor="w").pack(fill="x", padx=px(8))
+        for n in due_notes:
+            row = tk.Frame(sc.inner, bg=BG)
+            row.pack(fill="x", pady=px(1))
+            dot = tk.Canvas(row, width=px(10), height=px(14), bg=BG, highlightthickness=0)
+            dot.pack(side="left", padx=(px(8), px(4)))
+            dot.create_oval(px(1), px(3), px(9), px(11),
+                            fill=n.get("color") or ACCENT_C, outline="")
+            done = bool(n.get("done"))
+            tk.Label(row, text=str(n.get("text") or ""), bg=BG,
+                     fg=SUB if done else TEXT, font=_font(FS["small"]),
+                     anchor="w").pack(side="left")
+            if done:
+                tk.Label(row, text="✓", bg=BG, fg=GREEN,
+                         font=_font(FS["small"]), anchor="e").pack(side="right")
+
         sc.bind_wheel()
         w.update_idletasks()
         # inner 是 Canvas 的 window item，直接 winfo_reqheight() 经常偏小（Canvas 还没把
@@ -6897,37 +8102,15 @@ class Pet(tk.Tk, RoundWin):
             tk.Label(head, text=msg, bg=BG, fg=SUB, font=_font(FS["tiny"]), anchor="w",
                      justify="left").pack(anchor="w", padx=px(18), pady=(0, px(4)))
 
-        tk.Label(head, text="出行计划", bg=BG, fg=SUB, font=_font(FS["small"]), anchor="w").pack(
-            anchor="w", padx=px(18), pady=(0, px(2)))
+        tl_head = tk.Frame(head, bg=BG)
+        tl_head.pack(fill="x", padx=px(18), pady=(0, px(2)))
+        tl_title = tk.Label(tl_head, text="出行计划", bg=BG, fg=SUB,
+                            font=_font(FS["small"]), anchor="w")
+        tl_title.pack(side="left")
 
         # 出行计划列表：行数多时在本区域内滚动，不再被窗口高度截断；滚轮跟手
         sc = ScrollBody(b, px(348), px(160), BG)
         sc.pack(fill="x", padx=px(16), pady=(0, px(2)))
-
-        before, after = self.data.plan_of(nm, self.today)
-        lines = [(d, k, True) for d, k in before] + [(d, k, False) for d, k in after]
-        if not lines:
-            tk.Label(sc.inner, text="出行表中暂无该员工记录", bg=BG, fg=SUB,
-                     font=_font(FS["body"])).pack(anchor="w", pady=px(6))
-        # 只加粗「截止到今天最新的一次行程」（决定当前在岗/休假的那条）
-        cur_kind = "depart" if kind != "onduty" else "arrive"
-        for d, k, is_past in lines:
-            row = tk.Frame(sc.inner, bg=BG, height=px(24))
-            row.pack(fill="x")
-            row.pack_propagate(False)
-            strong = (start is not None and d == start and k == cur_kind)
-            fg = TEXT if strong else SUB
-            fnt = _font(FS["body"], "bold") if strong else _font(FS["body"])
-            tk.Label(row, text=d.strftime("%Y-%m-%d"), bg=BG, fg=fg, font=fnt, anchor="w").pack(side="left")
-            dot = tk.Canvas(row, width=px(12), height=px(24), bg=BG, highlightthickness=0)
-            dot.pack(side="left", padx=(px(6), 0))
-            dot.create_oval(px(2), px(9), px(9), px(15),
-                            fill=(GREEN if k == "arrive" else ORANGE), outline="")
-            tk.Label(row, text=("到达 N'Djamena" if k == "arrive" else "离开 N'Djamena"),
-                     bg=BG, fg=fg, font=fnt, anchor="w").pack(side="left")
-            gap = (d - self.today).days
-            tk.Label(row, text=("今天" if gap == 0 else ("%d天后" % gap if gap > 0 else "%d天前" % -gap)),
-                     bg=BG, fg=SUB, font=_font(FS["tiny"]), anchor="e").pack(side="right")
 
         # 底部固定区：中文名绑定（始终可见，不随列表滚动）
         bar = tk.Frame(b, bg=BG)
@@ -6935,7 +8118,6 @@ class Pet(tk.Tk, RoundWin):
 
         def _fit_list():
             # 头部固定 + 底部固定，中间留给可滚列表；按剩余空间把列表高度撑满。
-            # 行数少时列表只占到刚好高度；行数多时在此区域内滚动，不再被窗口截断。
             try:
                 b.update_idletasks()
                 body_h = b.winfo_height()
@@ -6945,15 +8127,81 @@ class Pet(tk.Tk, RoundWin):
                 sc_pad = px(2)
                 avail = body_h - head_h - bar_block - sc_pad
                 if avail < px(60):
-                    # 固定区本身就需要比窗口更高：把弹窗撑到刚好够放固定区 + 最小列表
                     w.fit_to(head_h + bar_block + px(60) + sc_pad)
                     b.update_idletasks()
                     body_h = b.winfo_height()
                     avail = body_h - head_h - bar_block - sc_pad
                 sc.set_height(int(max(px(60), avail)))
-                sc.bind_wheel()          # 给列表内每一行都绑滚轮，鼠标停在文字上也滚得动
+                sc.bind_wheel()
             except Exception:
                 pass
+
+        def render_events():
+            for ch in list(sc.inner.winfo_children()):
+                ch.destroy()
+            full = bool(getattr(self, "_timeline_full", False))
+            if full:
+                evs = self.data.people.get(nm, [])
+                lines = [(d, k, d <= self.today) for d, k in evs]
+                tk.Label(sc.inner, text="仅包含当前导入表可见记录：%s" % (
+                    self.data.file_name or "当前出行表"), bg=BG, fg=SUB,
+                    font=_font(FS["tiny"]), anchor="w", wraplength=px(330),
+                    justify="left").pack(fill="x", pady=(px(2), px(4)))
+            else:
+                before, after = self.data.plan_of(nm, self.today)
+                lines = [(d, k, True) for d, k in before] + [(d, k, False) for d, k in after]
+            if not lines:
+                tk.Label(sc.inner, text="出行表中暂无该员工记录", bg=BG, fg=SUB,
+                         font=_font(FS["body"])).pack(anchor="w", pady=px(6))
+            cur_kind = "depart" if kind != "onduty" else "arrive"
+            inserted = False
+            for d, k, is_past in lines:
+                if full and not inserted and d > self.today:
+                    tk.Label(sc.inner, text="当前：%s　推算%s（%s）" % (
+                        self.today.strftime("%Y-%m-%d"),
+                        "在岗" if kind == "onduty" else ("休假中" if kind == "leave" else "已离开"),
+                        "根据计划表最后一条记录推算"),
+                        bg=BG, fg=ACCENT_C, font=_font(FS["tiny"], "bold"),
+                        anchor="w").pack(fill="x", pady=(px(4), px(2)))
+                    inserted = True
+                row = tk.Frame(sc.inner, bg=BG, height=px(24))
+                row.pack(fill="x")
+                row.pack_propagate(False)
+                strong = (start is not None and d == start and k == cur_kind)
+                fg = TEXT if strong else SUB
+                fnt = _font(FS["body"], "bold") if strong else _font(FS["body"])
+                tk.Label(row, text=d.strftime("%Y-%m-%d"), bg=BG, fg=fg, font=fnt, anchor="w").pack(side="left")
+                dot = tk.Canvas(row, width=px(12), height=px(24), bg=BG, highlightthickness=0)
+                dot.pack(side="left", padx=(px(6), 0))
+                dot.create_oval(px(2), px(9), px(9), px(15),
+                                fill=(GREEN if k == "arrive" else ORANGE), outline="")
+                desc = ("到达乍得 · 返岗计划" if k == "arrive" else "离开乍得 · 休假计划") if full else (
+                    "到达 N'Djamena" if k == "arrive" else "离开 N'Djamena")
+                tk.Label(row, text=desc, bg=BG, fg=fg, font=fnt, anchor="w").pack(side="left")
+                gap = (d - self.today).days
+                tk.Label(row, text=("今天" if gap == 0 else ("%d天后" % gap if gap > 0 else "%d天前" % -gap)),
+                         bg=BG, fg=SUB, font=_font(FS["tiny"]), anchor="e").pack(side="right")
+                if full:
+                    copied = "%s %s %s" % (d.strftime("%Y-%m-%d"), desc, "计划" if gap > 0 else "记录")
+                    for wd in (row,):
+                        wd.bind("<Button-1>", lambda _e, t=copied: (
+                            self.clipboard_clear(), self.clipboard_append(t), self._toast("已复制该事件")))
+
+        def toggle_timeline():
+            full = not bool(getattr(self, "_timeline_full", False))
+            self._timeline_full = full
+            tl_title.config(text="完整时间轴" if full else "出行计划")
+            tl_btn.config(text="返回简版" if full else "查看完整时间轴")
+            render_events()
+            b.after_idle(_fit_list)
+
+        tl_btn = FlatButton(tl_head, "查看完整时间轴", command=toggle_timeline,
+                            width=px(104), height=px(20), bg=TINT_PAGER,
+                            hover=TINT_PAGER_HOVER, fg=ACCENT_C, radius=px(6),
+                            surface=BG, font=_font(FS["tiny"]))
+        tl_btn.pack(side="right")
+        self._timeline_full = False
+        render_events()
         b.after_idle(_fit_list)
 
         var = tk.StringVar(value=cn or "")
@@ -7105,6 +8353,9 @@ class MiniBar(tk.Toplevel):
         self.cv.bind("<B1-Motion>", self._move)
         self.cv.bind("<ButtonRelease-1>", self._release)
         self.cv.bind("<Button-3>", self._menu)
+        # v6：出行栏悬停摘要（鼠标移到别的模块栏时自动清空，不打扰）
+        self._travel_tip = Tooltip(self.cv, "", delay=350)
+        self.cv.bind("<Motion>", self._motion_tip, add="+")
         pop_in(self, level=alpha_level(self.pet))
         self.after(60000, self._tick)
         self.after(1000, self._sec_tick)
@@ -7182,16 +8433,69 @@ class MiniBar(tk.Toplevel):
             return (notes[0].get("color") if notes else None) or self.pet.NOTE_COLORS[0]
         return BG
 
+    def _travel_alerts(self):
+        """返回 (未查看异常数, 最近变更数)，均受配置开关控制。"""
+        try:
+            cfg = self.pet.cfg
+            diags = getattr(self.pet, "diagnostics", []) or []
+            # 信息级（久离/数据过期）不进胶囊徽标，避免长期挂红点
+            na = sum(1 for d in diags if d.get("level") in ("high", "medium", "low"))
+            if na and getattr(self.pet, "_anomaly_reviewed", False):
+                na = 0
+            if not cfg.get("capsule_show_data_alerts", True):
+                na = 0
+            nd = self.pet._diff_count() if cfg.get("capsule_show_plan_changes", True) else 0
+            return na, nd
+        except Exception:
+            return 0, 0
+
+    def _travel_summary(self):
+        d = self.pet.today
+        dep, arr = self.pet.data.events_on(d)
+        meta = getattr(self.pet.data, "source_meta", {}) or {}
+        ts = meta.get("loaded_at")
+        when = dt.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M") if ts else "—"
+        na, nd = self._travel_alerts()
+        s = "今日到达%d人 / 休假%d人\n最近更新：%s" % (len(arr), len(dep), when)
+        if na:
+            s += "\n数据异常：%d项未查看" % na
+        if nd:
+            s += "\n计划变更：%d项" % nd
+        return s
+
+    def _motion_tip(self, ev):
+        tip = getattr(self, "_travel_tip", None)
+        if tip is None:
+            return
+        keys = self._capsule_keys()
+        if "travel" not in keys:
+            tip.text = ""
+            return
+        i = keys.index("travel")
+        x0 = self.M + i * px(126)
+        tip.text = self._travel_summary() if x0 <= ev.x <= x0 + px(126) else ""
+
     def _paint_travel(self, x0, x1, h):
         d = self.pet.today
         dep, arr = self.pet.data.events_on(d)
         cx = (x0 + x1) // 2
+        # 数据状态小点：正常 / 过期 / 读取失败（只用一个点，不堆叠颜色）
+        codes = {x.get("code") for x in (getattr(self.pet, "diagnostics", []) or [])}
+        dot = "#C0392B" if getattr(self.pet, "_no_data", False) else (
+            ORANGE if "V04" in codes else GREEN)
+        self.cv.create_oval(x0 + px(8), px(11), x0 + px(13), px(16), fill=dot, outline="")
         self.cv.create_text(cx, px(14), text=fmt_date_cn(d),
                             fill=SUB, font=_font(FS["small"]))
         self.cv.create_text(cx - px(28), px(34), text="到%d" % len(arr),
                             fill=GREEN, font=_font(FS["head"], "bold"))
         self.cv.create_text(cx + px(26), px(34), text="休%d" % len(dep),
                             fill=ORANGE, font=_font(FS["head"], "bold"))
+        # 变更徽标放出行栏右上角；异常红色 !N 按用户口径去掉（数据异常只在检查面板看）
+        nd = self._travel_alerts()[1]
+        if nd:
+            self.cv.create_text(x1 - px(6), px(9),
+                                text=("Δ%d" % nd) if nd < 10 else "Δ9+",
+                                fill=ORANGE, font=_font(FS["small"], "bold"), anchor="ne")
 
     def _paint_memo(self, x0, x1, h):
         """便签胶囊：第一行「今日待办」，第二行「待办文字等N项」，放不下就「N项」。"""
@@ -7334,9 +8638,28 @@ class MiniBar(tk.Toplevel):
             if moved < 6:
                 self.restore()
 
+    def _pet_popup(self, fn):
+        """先恢复主窗口，再在空闲时开弹窗；避免隐藏状态下创建不可见弹窗。"""
+        pet = self.pet
+        self.restore()
+        try:
+            pet.after_idle(fn)
+        except Exception:
+            pass
+
+    def _quick_refresh(self):
+        try:
+            self.pet.refresh(force=True)
+        except Exception as e:
+            _log("mini refresh failed: %s" % e)
+
     def _menu(self, event):
         m = tk.Menu(self, tearoff=0, font=_font(FS["small"]), bg=BG, fg=TEXT,
                     activebackground="#EEF2FF", activeforeground=TEXT)
+        m.add_command(label="查看数据异常", command=lambda: self._pet_popup(self.pet._show_anomalies))
+        m.add_command(label="查看最近变更", command=lambda: self._pet_popup(self.pet._show_latest_diff))
+        m.add_command(label="立即刷新", command=self._quick_refresh)
+        m.add_separator()
         m.add_command(label="展开窗口", command=self.restore)
         m.add_separator()
         m.add_command(label="退出", command=self.pet.destroy)
