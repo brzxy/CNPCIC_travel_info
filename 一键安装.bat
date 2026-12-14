@@ -1,20 +1,26 @@
 @echo off
-cd /d "%~dp0"
 setlocal enabledelayedexpansion
-
+title CNPCIC Travel Assistant - Installer
 echo ============================================================
-echo   CNPCIC Travel Assistant - Installer  (ASCII build)
+echo   CNPCIC Travel Assistant - One-File Installer
 echo ============================================================
-echo This tool needs Python 3 with tkinter, which is bundled.
-echo It uses NO third-party packages, except one optional add-on:
-echo pywin32, used only to read the travel table from Outlook public
-echo folders. If it is not available, that auto-fetch is simply skipped
-echo and you can keep dropping the Excel file in by hand.
-echo The installer will check Python, then create a launcher. If Python
-echo is missing it can download and install Python 3.12 with tcl/tk
-echo when you are online.
-echo See the included notes file for the Chinese usage guide.
+echo This single file downloads the app from GitHub, then sets up
+echo Python and a desktop shortcut. Internet is needed once for
+echo the download; Python setup may also need internet.
 echo.
+set "INSTALL=%USERPROFILE%\CNPCIC Travel"
+echo Install folder: !INSTALL!
+echo.
+
+echo [..] Downloading app files from GitHub...
+powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnAAoAdAByAHkAIAB7ACAAWwBOAGUAdAAuAFMAZQByAHYAaQBjAGUAUABvAGkAbgB0AE0AYQBuAGEAZwBlAHIAXQA6ADoAUwBlAGMAdQByAGkAdAB5AFAAcgBvAHQAbwBjAG8AbAA9AFsATgBlAHQALgBTAGUAYwB1AHIAaQB0AHkAUAByAG8AdABvAGMAbwBsAFQAeQBwAGUAXQA6ADoAVABsAHMAMQAyACAAfQAgAGMAYQB0AGMAaAAgAHsAfQAKACQAbwB3AG4AZQByAD0AJwBiAHIAegB4AHkAJwA7ACAAJAByAGUAcABvAD0AJwBDAE4AUABDAEkAQwBfAHQAcgBhAHYAZQBsAF8AaQBuAGYAbwAnAAoAJABkAGUAcwB0AD0ASgBvAGkAbgAtAFAAYQB0AGgAIAAkAGUAbgB2ADoAVQBTAEUAUgBQAFIATwBGAEkATABFACAAJwBDAE4AUABDAEkAQwAgAFQAcgBhAHYAZQBsACcACgBOAGUAdwAtAEkAdABlAG0AIAAtAEkAdABlAG0AVAB5AHAAZQAgAEQAaQByAGUAYwB0AG8AcgB5ACAALQBGAG8AcgBjAGUAIAAtAFAAYQB0AGgAIAAkAGQAZQBzAHQAIAB8ACAATwB1AHQALQBOAHUAbABsAAoAJABoAD0AQAB7ACcAVQBzAGUAcgAtAEEAZwBlAG4AdAAnAD0AJwBDAE4AUABDAEkAQwAtAEkAbgBzAHQAYQBsAGwAZQByACcAOwAnAEEAYwBjAGUAcAB0ACcAPQAnAGEAcABwAGwAaQBjAGEAdABpAG8AbgAvAHYAbgBkAC4AZwBpAHQAaAB1AGIAKwBqAHMAbwBuACcAfQAKACQAdwBhAG4AdAA9AEAAKAAnAPpRTIgfkMiJLgBwAHkAdwAnACwAJwB/Tyh19IsOZi4AdAB4AHQAJwAsACcAcGVuYy8AZQB4AHAAbwByAHQAXwBkAG8AbgBlAF8AbgBvAHQAZQBzAC4AcAB5ACcALAAnAHBlbmMvAPxb+lHyXYxbEGL7TqFSLgBiAGEAdAAnACkACgBmAG8AcgBlAGEAYwBoACgAJAB3ACAAaQBuACAAJAB3AGEAbgB0ACkAewAKACAAIAAkAHMAZQBnAD0AQAAoACQAdwAgAC0AcwBwAGwAaQB0ACAAJwAvACcAKQAKACAAIAAkAGEAcABpAD0AJwBoAHQAdABwAHMAOgAvAC8AYQBwAGkALgBnAGkAdABoAHUAYgAuAGMAbwBtAC8AcgBlAHAAbwBzAC8AJwArACQAbwB3AG4AZQByACsAJwAvACcAKwAkAHIAZQBwAG8AKwAnAC8AYwBvAG4AdABlAG4AdABzAC8AJwAKACAAIAAkAGEAcABpACsAPQAgACgAKAAkAHMAZQBnACAAfAAgAEYAbwByAEUAYQBjAGgALQBPAGIAagBlAGMAdAAgAHsAIABbAHUAcgBpAF0AOgA6AEUAcwBjAGEAcABlAEQAYQB0AGEAUwB0AHIAaQBuAGcAKAAkAF8AKQAgAH0AKQAgAC0AagBvAGkAbgAgACcALwAnACkACgAgACAAJABqAD0ASQBuAHYAbwBrAGUALQBSAGUAcwB0AE0AZQB0AGgAbwBkACAALQBVAHIAaQAgACQAYQBwAGkAIAAtAEgAZQBhAGQAZQByAHMAIAAkAGgAIAAtAFQAaQBtAGUAbwB1AHQAUwBlAGMAIAAzADAACgAgACAAJABiAD0AWwBDAG8AbgB2AGUAcgB0AF0AOgA6AEYAcgBvAG0AQgBhAHMAZQA2ADQAUwB0AHIAaQBuAGcAKAAoACQAagAuAGMAbwBuAHQAZQBuAHQAIAAtAHIAZQBwAGwAYQBjAGUAIAAnAFwAcwAnACwAJwAnACkAKQAKACAAIABpAGYAKAAkAHcAIAAtAGUAcQAgACcA+lFMiB+QyIkuAHAAeQB3ACcAIAAtAGEAbgBkACAAJABiAC4ATABlAG4AZwB0AGgAIAAtAGwAdAAgADEAMAAwADAAMAAwACkAewAgAHQAaAByAG8AdwAgACcAZABvAHcAbgBsAG8AYQBkAGUAZAAgAHMAYwByAGkAcAB0ACAAaQBzACAAdABvAG8AIABzAG0AYQBsAGwAJwAgAH0ACgAgACAAJABvAHUAdAA9AEoAbwBpAG4ALQBQAGEAdABoACAAJABkAGUAcwB0ACAAKAAoACQAcwBlAGcAKQAgAC0AagBvAGkAbgAgACcAXAAnACkACgAgACAATgBlAHcALQBJAHQAZQBtACAALQBJAHQAZQBtAFQAeQBwAGUAIABEAGkAcgBlAGMAdABvAHIAeQAgAC0ARgBvAHIAYwBlACAALQBQAGEAdABoACAAKABTAHAAbABpAHQALQBQAGEAdABoACAALQBQAGEAcgBlAG4AdAAgACQAbwB1AHQAKQAgAHwAIABPAHUAdAAtAE4AdQBsAGwACgAgACAAWwBJAE8ALgBGAGkAbABlAF0AOgA6AFcAcgBpAHQAZQBBAGwAbABCAHkAdABlAHMAKAAkAG8AdQB0ACwAJABiACkACgAgACAAVwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAoACcAWwBPAEsAXQAgACcAKwAkAHcAKQAKAH0ACgBXAHIAaQB0AGUALQBPAHUAdABwAHUAdAAgACgAJwBbAE8ASwBdACAASQBuAHMAdABhAGwAbABlAGQAIAB0AG8AIAAnACsAJABkAGUAcwB0ACkACgA=
+
+if errorlevel 1 goto :dl_failed
+echo [OK] App files downloaded.
+echo.
+
+cd /d "%INSTALL%"
+if not exist "*.pyw" goto :dl_failed
 
 set "PYEXE="
 call :detect
@@ -68,6 +74,13 @@ echo.
 pause
 exit /b 1
 
+:dl_failed
+echo [X] Download failed. Check your internet, or get the full package:
+echo     https://github.com/brzxy/CNPCIC_travel_info
+echo.
+pause
+exit /b 1
+
 :found
 echo [OK] Python found: %PYEXE%
 echo.
@@ -99,12 +112,12 @@ echo for %%%%f in (*.pyw) do start "" "%PYEXE%" "%%%%~dpf%%%%f">> "start_app.bat
 echo [OK] Launcher created: start_app.bat
 echo.
 
-rem ---- optional desktop shortcut (Chinese path passed as a variable, UTF-16 safe) ----
+rem ---- optional desktop shortcut ----
 set "ASK="
 set /p "ASK=Create desktop shortcut? (Y/N): "
 if /i not "!ASK!"=="Y" goto :skipsc
 for %%f in (*.pyw) do set "APP=%%~dpf%%f"
-powershell -NoProfile -Command "$ws=New-Object -ComObject WScript.Shell; $desktop=$ws.SpecialFolders('Desktop'); if(-not $desktop){$desktop=[Environment]::GetFolderPath('UserProfile')+'\Desktop'}; $sc=$ws.CreateShortcut($desktop+'\CNPCIC Travel.lnk'); $sc.TargetPath='%PYEXE%'; $sc.Arguments='%APP%'; $sc.WorkingDirectory='%~dp0'; $sc.Description='CNPCIC Travel Assistant'; $sc.Save()"
+powershell -NoProfile -Command "$ws=New-Object -ComObject WScript.Shell; $desktop=$ws.SpecialFolders('Desktop'); if(-not $desktop){$desktop=[Environment]::GetFolderPath('UserProfile')+'\Desktop'}; $sc=$ws.CreateShortcut($desktop+'\CNPCIC Travel.lnk'); $sc.TargetPath='%PYEXE%'; $sc.Arguments='%APP%'; $sc.WorkingDirectory='%CD%'; $sc.Description='CNPCIC Travel Assistant'; $sc.Save()"
 echo [OK] Desktop shortcut created
 :skipsc
 echo.
@@ -115,6 +128,7 @@ if /i "!RUN!"=="Y" start "" "%PYEXE%" "%APP%"
 
 echo.
 echo Done. Double-click start_app.bat any time to open the app.
+echo Install folder: %INSTALL%
 echo.
 pause
 exit /b 0
