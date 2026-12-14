@@ -1905,7 +1905,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v6"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121401         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121402         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -2216,10 +2216,14 @@ def _safe_alpha(win, v):
 
 
 def fade_in(win, level=1.0, steps=8, interval=16):
-    """淡入动画；level 是最终不透明度。走 Win32 以保住圆角颜色键。"""
-    for i in range(1, steps + 1):
-        v = level * i / float(steps)
-        win.after(i * interval, lambda vv=v: set_win_alpha(win, vv))
+    """淡入动画；level 是最终不透明度。走 Win32 以保住圆角颜色键。
+
+    统一走时间驱动的 animate_value：机器掉帧只是少画几帧，不会把动画拖慢，
+    也不会出现固定步数在慢机上「一格一格跳」的观感。
+    """
+    animate_value(win, 0.0, float(level), steps * interval,
+                  lambda v: set_win_alpha(win, v), ease=smoothstep,
+                  interval=interval)
 
 
 def _pop_step(win, x, y, dy, t, level):
@@ -2255,9 +2259,11 @@ def pop_in(win, level=1.0, dy=12, steps=7, interval=16):
             except Exception:
                 x, y = 0, 0
         set_win_alpha(win, 0.0, level)
-        for i in range(1, steps + 1):
-            t = i / float(steps)
-            win.after(i * interval, _pop_step, win, x, y, dy, t, level)
+        # 用时间驱动的单条动画替代固定步数 after 链：掉帧不会把开场拖成慢动作，
+        # 也避免多个 after 帧叠在一起互相抢 geometry。
+        animate_value(win, 0.0, 1.0, steps * interval,
+                      lambda t: _pop_step(win, x, y, dy, t, level),
+                      ease=smoothstep, interval=interval)
     except Exception:
         try:
             set_win_alpha(win, level, level)
@@ -2708,13 +2714,23 @@ class FlatButton(tk.Canvas):
         self._tween_to(color)
 
     def _tween_to(self, target, steps=4, interval=14):
+        """主题色过渡：同一控件只保留最新一条动画，快速划进划出不叠帧。
+
+        animate_value 推进的是数值进度（0→1），颜色字符串必须在帧回调里
+        再用 _mix 插值；直接把 "#RRGGBB" 当 start/end 传进去会在数值运算时
+        抛异常，导致换主题色后按钮颜色完全不更新。
+        """
+        gen = getattr(self, "_tween_gen", 0) + 1
+        self._tween_gen = gen
         start = self._cur or target
-        try:
-            for i in range(1, steps + 1):
-                cc = _mix(start, target, i / float(steps))
-                self.after(i * interval, self._set_color, cc)
-        except Exception:
-            self._set_color(target)
+        def frame(t):
+            if getattr(self, "_tween_gen", 0) == gen:
+                self._set_color(_mix(start, target, t))
+        def done():
+            if getattr(self, "_tween_gen", 0) == gen:
+                self._set_color(target)
+        animate_value(self, 0.0, 1.0, steps * interval, frame,
+                      on_done=done, ease=smoothstep, interval=interval)
 
     def _set_color(self, c):
         self._cur = c
@@ -3989,10 +4005,19 @@ class Pet(tk.Tk, RoundWin):
     def _pulse(self, btn):
         """刷新时给按钮一个短暂的呼吸/脉冲反馈（自终止，不开常驻定时器）。"""
         try:
-            for i in range(6):
-                on = (i % 2 == 0)
-                self.after(i * 80, (lambda o=on: btn._set_color(btn.hover if o else btn.base)))
-            self.after(6 * 80, lambda: btn._set_color(btn.base))
+            gen = getattr(self, "_pulse_gen", 0) + 1
+            self._pulse_gen = gen
+            base, hover = btn.base, btn.hover
+            def frame(p):
+                if getattr(self, "_pulse_gen", 0) != gen:
+                    return
+                # 一个完整正弦呼吸：0 → hover → base，不再逐帧硬切颜色。
+                btn._set_color(_mix(base, hover, abs(math.sin(math.pi * p))))
+            def done():
+                if getattr(self, "_pulse_gen", 0) == gen:
+                    btn._set_color(base)
+            animate_value(self, 0.0, 1.0, 480, frame, on_done=done,
+                          ease=None, interval=16)
         except Exception:
             pass
 
@@ -4155,10 +4180,16 @@ class Pet(tk.Tk, RoundWin):
                 occupied = view.winfo_y()
             except Exception:
                 occupied = 0
-            # 真正留给模块的垂直预算（搜索框等固定区已经扣掉）。预算或宽度变化
-            # 时先重建一次模块：卡片张数、便签/倒计时列表高度都按新预算算。其余
-            # 操作（勾选便签、翻页等）预算没变，不会重建，滚动/输入手感不受影响。
-            new_budget = max(px(120), body_h - occupied)
+            # 真正留给模块的垂直预算（搜索框等固定区已经扣掉）。搜索结果弹出时
+            # result_box 会逐帧变高，但它不该参与模块预算——否则每帧都触发一次
+            # 模块重建，页面会一顿一顿地刷新。这里把它扣掉，模块布局只按窗口
+            # 本身的可用高度算；结果区展开只压缩可视视口，不改模块内容。
+            try:
+                rb = getattr(self, "result_box", None)
+                dynamic_h = rb.winfo_height() if rb is not None and rb.winfo_exists() else 0
+            except Exception:
+                dynamic_h = 0
+            new_budget = max(px(120), body_h - occupied + int(dynamic_h))
             old_budget = getattr(self, "_layout_budget", None)
             old_width = getattr(self, "_layout_width", None)
             if (old_budget is None or old_width != self.W
@@ -4202,6 +4233,28 @@ class Pet(tk.Tk, RoundWin):
         cw = self.cw
         entry.place(x=px(12), y=px(8), width=max(px(40), cw - px(100)), height=px(22))
         btn.place(x=cw - px(76), y=px(6))
+
+    def _sync_viewport(self):
+        """只同步滚动视口，不动窗口几何/模块布局。
+
+        搜索结果展开动画每帧都会改 result_box 高度，进而改变 view 在 body 里的
+        y 偏移。这里只把视口高度和滚动域对齐到当前可见区域，避免每帧跑完整
+        _fit()（那会重排模块、重画标题栏、甚至重建卡片，滚动就卡住）。
+        """
+        view = getattr(self, "body_view", None)
+        if view is None:
+            return
+        try:
+            self.update_idletasks()
+            top = px(HEAD_H) - 1
+            body_h = getattr(self, "H", 0) - top - 2 * self.M - BOTTOM_PAD
+            occupied = view.winfo_y()
+            view.set_height(max(px(30), body_h - occupied))
+            view._pad_bottom = 0
+            view.cv.configure(scrollregion=(0, 0, view._sw - view._bar_w,
+                                            view.measure_content()))
+        except Exception:
+            pass
 
     # ------------------------------------------------ 构建
     def _init_extra(self):
@@ -7146,12 +7199,17 @@ class Pet(tk.Tk, RoundWin):
         self._result_gen = getattr(self, "_result_gen", 0) + 1
 
     def _set_result_h(self, h, gen=None):
-        """设结果区高度并同步窗口高度 -> 下方卡片平滑下移/上移。"""
+        """设结果区高度并只同步滚动视口 -> 下方卡片平滑下移/上移。
+
+        这里绝不调用 _fit()：那会重排/重建模块并重画整窗，滚轮搜索结果展开时
+        每帧都跑一次，看起来就是「刷新好几帧」。窗口高度与模块布局保持不变，
+        只让可视区跟着 result_box 的高度变化即可。
+        """
         if gen is not None and gen != getattr(self, "_result_gen", 0):
             return
         try:
             self.result_box.config(height=max(0, int(round(h))))
-            self._fit()
+            self._sync_viewport()
         except Exception:
             pass
 
@@ -7221,7 +7279,7 @@ class Pet(tk.Tk, RoundWin):
                 self.result_box.pack_propagate(1)
             except Exception:
                 pass
-            self._fit()
+            self._sync_viewport()
 
         try:
             cur = self.result_box.winfo_height() or 0
@@ -8376,11 +8434,15 @@ class MiniBar(tk.Toplevel):
         w, h = self.W, self.H
         M = self.M
         r = px(15)
-        # 胶囊始终裁成圆角矩形（消除方角）；毛玻璃开启时面板透明，Acrylic 模糊透出来
-        try:
-            round_window(_top_hwnd(self), w, h, r)
-        except Exception:
-            pass
+        # 胶囊始终裁成圆角矩形（消除方角）；毛玻璃开启时面板透明，Acrylic 模糊透出来。
+        # 拖动流动动画每帧都会重绘画布，但窗口区域没变时不必反复 SetWindowRgn。
+        rgn_key = (w, h, r)
+        if getattr(self, "_rgn_key", None) != rgn_key:
+            try:
+                round_window(_top_hwnd(self), w, h, r)
+                self._rgn_key = rgn_key
+            except Exception:
+                pass
         self.cv.delete("all")
         keys = self._capsule_keys()
         # 单栏沿用旧外观（便签栏用便签颜色）；多栏统一白底，栏间用细分隔线
@@ -8604,7 +8666,7 @@ class MiniBar(tk.Toplevel):
             return
         self._flow = (self._flow + 1) % 1000
         self._paint()
-        self.after(40, self._flow_anim)
+        self.after(24, self._flow_anim)   # 约 40fps；圆角区域已缓存，重绘很轻
 
     def _press(self, event):
         if getattr(self, "_shaking", False):   # 提醒中：先点气泡「已阅」，不跟着拖
