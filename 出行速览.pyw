@@ -1586,6 +1586,28 @@ class TravelDiffEngine:
         return m
 
     @staticmethod
+    def merge_plan_events(items):
+        """同一人的离开/到达算一条计划；已合并过的条目原样保留（幂等，兼容旧 diff）。"""
+        out, grouped = [], {}
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            if it.get("plan_dates"):
+                out.append(it)
+                continue
+            k = it.get("person", "")
+            if k:
+                grouped.setdefault(k, []).append(it)
+        for k in sorted(grouped):
+            evs = sorted(grouped[k], key=lambda e: (str(e.get("date", "")),
+                                                    str(e.get("event_type", ""))))
+            out.append({"person": k, "date": evs[0].get("date", ""),
+                        "event_type": evs[0].get("event_type", ""),
+                        "plan_dates": [(e.get("date", ""), e.get("event_type", ""))
+                                       for e in evs]})
+        return sorted(out, key=lambda x: str(x.get("person", "")))
+
+    @staticmethod
     def compare(previous, current):
         var = TravelDiffEngine._combined_variants(previous, current)
 
@@ -1635,12 +1657,15 @@ class TravelDiffEngine:
                  for k, d, t in added if (k, d, t) not in used_add]
         removed = [{"person": k, "date": d, "event_type": t}
                    for k, d, t in removed if (k, d, t) not in used_rem]
+        # 同一人的离开/到达是同一次出行计划，合并成一条再计数、再展示
+        added = TravelDiffEngine.merge_plan_events(added)
+        removed = TravelDiffEngine.merge_plan_events(removed)
         same = not (added or removed or date_changed or type_changed)
         parts = []
         if added:
-            parts.append("新增%d项" % len(added))
+            parts.append("新增%d个计划" % len(added))
         if removed:
-            parts.append("未再出现%d项" % len(removed))
+            parts.append("未再出现%d个计划" % len(removed))
         if date_changed:
             parts.append("日期调整%d项" % len(date_changed))
         if type_changed:
@@ -1905,7 +1930,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v6"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121502         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121503         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -5110,11 +5135,19 @@ class Pet(tk.Tk, RoundWin):
                     self._toast("已建立比较基线，从下一次更新开始记录变化")
                 return
             if prev.get("semantic_hash") == h:
-                self.diff_result = dict(empty, summary="与上一版计划内容一致",
-                                        prev_file=prev.get("source_file", ""),
-                                        cur_file=snap.get("source_file", ""),
-                                        prev_archived=prev.get("archived", ""),
-                                        cur_archived=archived)
+                # 内容没变时不能拿「刚存进去的当前快照」再比一次：重复刷新
+                # 会让 prev 就是本次表，比出「最新 vs 最新」，把上一次真实
+                # 对比（旧表→新表）从内存里覆盖掉，窗口就看不出差别了。
+                # 沿用磁盘上针对这份快照保存的 diff；磁盘也没有才退回提示。
+                saved = store.latest_diff()
+                if saved and saved.get("cur_snapshot_id") == prev.get("snapshot_id"):
+                    self.diff_result = saved
+                elif not getattr(self, "diff_result", None):
+                    self.diff_result = dict(empty, summary="与上一版计划内容一致",
+                                            prev_file=prev.get("source_file", ""),
+                                            cur_file=snap.get("source_file", ""),
+                                            prev_archived=prev.get("archived", ""),
+                                            cur_archived=archived)
                 return
             diff = TravelDiffEngine.compare(prev, snap)
             # 写清对比双方是哪两份 Excel + 归档路径，弹窗里可一键调出上一版原件
@@ -5137,7 +5170,11 @@ class Pet(tk.Tk, RoundWin):
 
     def _diff_count(self):
         d = getattr(self, "diff_result", None) or {}
-        return sum(len(d.get(k) or []) for k in ("added", "removed", "date_changed", "type_changed"))
+        # added/removed 按人合并后再数：同一人的离开+到达只算一个计划
+        n = sum(len(TravelDiffEngine.merge_plan_events(d.get(k)))
+                for k in ("added", "removed"))
+        n += sum(len(d.get(k) or []) for k in ("date_changed", "type_changed"))
+        return n
 
     def refresh(self, force=False, async_=False):
         # 始终以脚本目录里「最新」的出行表为准：新拖进来的会自然胜出，
@@ -8133,10 +8170,15 @@ class Pet(tk.Tk, RoundWin):
         cn = self.book.get(person) if person else ""
         who = ("%s（%s）" % (cn, person)) if cn and cn != person else (cn or person)
         typ = "到达" if item.get("event_type") == "arrive" else "离开"
-        if kind == "added":
-            return "新增计划：%s，%s %s" % (who, item.get("date", ""), typ)
-        if kind == "removed":
-            return "本版未再出现：%s，%s %s（需核对，不代表取消）" % (who, item.get("date", ""), typ)
+        if kind in ("added", "removed"):
+            # 同一人离开+到达合并成一条：把该人本次全部事件并排写出来
+            pairs = item.get("plan_dates") or [(item.get("date", ""), item.get("event_type", ""))]
+            desc = " / ".join("%s%s" % (str(d)[5:] if len(str(d)) >= 10 else d,
+                                         "离开" if t == "depart" else "到达")
+                              for d, t in pairs)
+            if kind == "added":
+                return "新增计划：%s，%s" % (who, desc)
+            return "本版未再出现：%s，%s（需核对，不代表取消）" % (who, desc)
         if kind == "date_changed":
             ot = "到达" if item.get("event_type") == "arrive" else "离开"
             return "日期调整：%s %s由 %s 调整为 %s" % (
@@ -8150,7 +8192,21 @@ class Pet(tk.Tk, RoundWin):
 
     def _show_latest_diff(self, _e=None):
         store = getattr(self, "_snapshot_store", None)
-        diff = getattr(self, "diff_result", None) or (store.latest_diff() if store else None) or {}
+        raw = getattr(self, "diff_result", None) or (store.latest_diff() if store else None) or {}
+        # 兼容旧 diff：同一人的离开/到达合并成一条计划，摘要也按新口径重算
+        diff = dict(raw)
+        diff["added"] = TravelDiffEngine.merge_plan_events(raw.get("added"))
+        diff["removed"] = TravelDiffEngine.merge_plan_events(raw.get("removed"))
+        parts = []
+        if diff["added"]:
+            parts.append("新增%d个计划" % len(diff["added"]))
+        if diff["removed"]:
+            parts.append("未再出现%d个计划" % len(diff["removed"]))
+        for key, label in (("date_changed", "日期调整"), ("type_changed", "类型变化")):
+            if diff.get(key):
+                parts.append("%s%d项" % (label, len(diff[key])))
+        diff["summary"] = ("、".join(parts) if parts else
+                           ("与上一版计划内容一致" if diff.get("same") else ""))
         w = self._open_popup("出行计划变更", px(440), px(360))
         meta = getattr(self.data, "source_meta", {}) or {}
         prev_name = diff.get("prev_file") or "上一份出行表"
@@ -8218,13 +8274,31 @@ class Pet(tk.Tk, RoundWin):
             holder.update_idletasks()
             sc.set_height(max(px(60), min(sc.measure_content(), px(230))))
 
+        filter_btns = []
+
+        def paint_filter():
+            """每次点选后重刷五个筛选按钮的选中态，不能只在建按钮时算一次。"""
+            for btn, key in filter_btns:
+                on = self._diff_filter == key
+                btn.set_colors(ACCENT_C if on else TINT_PAGER,
+                               ACCENT_C if on else TINT_PAGER_HOVER)
+                btn.set_fg("#FFFFFF" if on else ACCENT_C)
+                btn.font = _font(FS["small"], "bold" if on else "normal")
+                btn.set_text(btn.text)
+
         for label, key in kinds:
             on = self._diff_filter == key
-            FlatButton(filt, label, command=lambda k=key: (setattr(self, "_diff_filter", k), draw()),
-                       width=px(60), height=px(22), bg=ACCENT_C if on else TINT_PAGER,
-                       hover=ACCENT_C if on else TINT_PAGER_HOVER,
-                       fg="#FFFFFF" if on else ACCENT_C, radius=px(7), surface=BG,
-                       font=_font(FS["small"])).pack(side="left", padx=(0, px(4)))
+            btn = FlatButton(filt, label,
+                             command=lambda k=key: (setattr(self, "_diff_filter", k),
+                                                    paint_filter(), draw()),
+                             width=px(60), height=px(22),
+                             bg=ACCENT_C if on else TINT_PAGER,
+                             hover=ACCENT_C if on else TINT_PAGER_HOVER,
+                             fg="#FFFFFF" if on else ACCENT_C, radius=px(7), surface=BG,
+                             font=_font(FS["small"]))
+            btn.pack(side="left", padx=(0, px(4)))
+            filter_btns.append((btn, key))
+        paint_filter()
         draw()
         w.fit_to(pad=px(16))
 
@@ -8958,12 +9032,8 @@ class MiniBar(tk.Toplevel):
                             fill=GREEN, font=_font(FS["head"], "bold"))
         self.cv.create_text(cx + px(26), px(34), text="离%d" % len(dep),
                             fill=ORANGE, font=_font(FS["head"], "bold"))
-        # 变更徽标放出行栏右上角；异常红色 !N 按用户口径去掉（数据异常只在检查面板看）
-        nd = self._travel_alerts()[1]
-        if nd:
-            self.cv.create_text(x1 - px(6), px(9),
-                                text=("Δ%d" % nd) if nd < 10 else "Δ9+",
-                                fill=ORANGE, font=_font(FS["small"], "bold"), anchor="ne")
+        # 角标按用户口径全部去掉：异常 !N、变更 ΔN/Δ9+ 都不画。
+        # 变更项数仍保留在悬浮说明和右键「查看最近变更」入口里。
 
     def _paint_memo(self, x0, x1, h):
         """便签胶囊：第一行「今日待办」，第二行「待办文字等N项」，放不下就「N项」。"""
