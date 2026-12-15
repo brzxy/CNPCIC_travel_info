@@ -1905,7 +1905,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v6"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121501         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121502         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -3850,7 +3850,7 @@ class Pet(tk.Tk, RoundWin):
         "capsule_on": [],              # 激活到桌面胶囊的模块；空=沿用旧行为（跟随大模块）
         "notes": [],                   # 便签 [{id,text,color}]
         "tasks": [],                   # 旧版待办（保留兼容）
-        "countdowns": [],              # 倒计时 [{id,text,end_ts,fired}] end_ts=到期时间戳
+        "countdowns": [],              # 倒计时 [{id,text,mode,seconds,target_time,end_ts,fired}]；mode=duration 目标时长 / time 24小时制目标时间
         # ---- v6 新增（全部 setdefault，旧配置不丢失） ----
         "travel_view": "days",          # 出行模块视图：days 三日卡片 / calendar 月历
         "calendar_last_month": "",      # 上次浏览月份 YYYY-MM
@@ -3939,6 +3939,14 @@ class Pet(tk.Tk, RoundWin):
                     c["seconds"] = 300
             except Exception:
                 c["seconds"] = 300
+            # v6 目标时间模式：旧数据一律当「目标时长」，不丢原提醒
+            c.setdefault("mode", "duration")
+            if c.get("mode") == "time" and not c.get("target_time"):
+                try:
+                    lt = dt.datetime.fromtimestamp(float(c.get("end_ts") or 0))
+                    c["target_time"] = "%02d:%02d" % (lt.hour, lt.minute)
+                except Exception:
+                    c["target_time"] = "09:00"
         return cfg
 
     def save_cfg(self):
@@ -6484,6 +6492,33 @@ class Pet(tk.Tk, RoundWin):
             return "%d : %02d : %02d" % (sec // 3600, (sec % 3600) // 60, sec % 60)
         return "%02d : %02d" % (sec // 60, sec % 60)
 
+    @staticmethod
+    def _cd_mode(c):
+        """兼容旧数据：没有 mode 字段的倒计时一律按「目标时长」处理。"""
+        return "time" if (c or {}).get("mode") == "time" else "duration"
+
+    @staticmethod
+    def _cd_target(c):
+        """返回 24 小时制目标时间 HH:MM；非目标时间模式返回空串。"""
+        if Pet._cd_mode(c) != "time":
+            return ""
+        t = str((c or {}).get("target_time") or "")
+        return t if re.match(r"^\d{1,2}:\d{2}$", t) else ""
+
+    @staticmethod
+    def _target_ts(hhmm, now=None):
+        """目标时间（24 小时制）的下一次到点时间戳；已过则顺延到明天。"""
+        now = time.time() if now is None else now
+        try:
+            hh, mm = [int(x) for x in str(hhmm).split(":")[:2]]
+        except Exception:
+            hh, mm = 9, 0
+        local = dt.datetime.fromtimestamp(now)
+        when = local.replace(hour=hh % 24, minute=mm % 60, second=0, microsecond=0)
+        if when.timestamp() <= now:
+            when += dt.timedelta(days=1)
+        return when.timestamp()
+
     def _build_alarm_module(self, parent, big):
         cds = self.cfg.get("countdowns") or []
         head = tk.Frame(parent, bg=BG)
@@ -6590,6 +6625,15 @@ class Pet(tk.Tk, RoundWin):
             dur.pack(side="right", padx=(0, px(4)))
             dur._no_drag = True
         tm.pack(side="right")
+        # 目标时间模式：在剩余分秒左边补一个 24 小时制目标时间，
+        # 让用户一眼看到「几点响」而不只是「还剩多久」。
+        tgt = self._cd_target(c)
+        if tgt:
+            tg = tk.Label(row, text="目标 " + tgt, bg=BG, fg=SUB,
+                          font=_font(FS["tiny"]), anchor="e")
+            tg.pack(side="right", padx=(0, px(4)))
+            tg._no_drag = True
+            Tooltip(tg, "提醒目标时间 %s（24小时制）" % tgt)
 
     def _countdown_delete(self, c):
         cds = self.cfg.get("countdowns") or []
@@ -6601,17 +6645,25 @@ class Pet(tk.Tk, RoundWin):
         self._fit()
 
     def _restart_countdown(self, c):
-        """按新建时保存的总时长重新开始；老数据没有时长就按默认5分钟。"""
-        try:
-            total = int(float(c.get("seconds") or 0))
-        except Exception:
-            total = 0
-        if total <= 0:
-            total = 300
+        """按目标时长重开；目标时间模式则顺延到下一次到点（今天已过就明天）。"""
         now = time.time()
+        if self._cd_mode(c) == "time":
+            target = self._cd_target(c) or "09:00"
+            end = self._target_ts(target, now)
+            total = max(1, int(end - now))
+            msg = "已重设提醒：%s  %s" % (target, c.get("text") or "（无提醒内容）")
+        else:
+            try:
+                total = int(float(c.get("seconds") or 0))
+            except Exception:
+                total = 0
+            if total <= 0:
+                total = 300
+            end = now + total
+            msg = "重新开始：%s  %s" % (self._fmt_left(total), c.get("text") or "（无提醒内容）")
         c["seconds"] = total
         c["start_ts"] = now
-        c["end_ts"] = now + total
+        c["end_ts"] = end
         c["fired"] = ""
         # 重开后旧的到点提醒不该还挂在胶囊上
         try:
@@ -6624,16 +6676,16 @@ class Pet(tk.Tk, RoundWin):
         self._rebuild_modules()
         self._render()
         self._fit()
-        self._toast("重新开始：%s  %s" % (self._fmt_left(total), c.get("text") or "（无提醒内容）"))
+        self._toast(msg)
 
     def _edit_countdown(self, c):
-        """新建/编辑倒计时：提醒内容 + 时长（分:秒）。"""
+        """新建/编辑倒计时：提醒内容 + 目标时长或 24 小时制目标时间。"""
         if self._popup and self._popup.winfo_exists():
             try:
                 self._popup.destroy()
             except Exception:
                 pass
-        w = Popup(self, "倒计时" if c else "新建倒计时", px(246), px(176))
+        w = Popup(self, "倒计时" if c else "新建倒计时", px(256), px(176))
         self._popup = w
         b = w.body
         pad = px(16)
@@ -6666,16 +6718,36 @@ class Pet(tk.Tk, RoundWin):
             ent.configure(fg=SUB)
             ent.insert("1.0", PH)
 
-        r2 = tk.Frame(b, bg=BG); r2.pack(fill="x", padx=pad, pady=(px(12), 0))
-        tk.Label(r2, text="时长", bg=BG, fg=TEXT, font=_font(FS["head"])).pack(side="left")
-        mm = ThemeSpin(r2, from_=0, to=999, width=4, format="%02.0f",
+        # 两种设定方式：目标时长（原行为）/ 目标时间（闹钟式 24 小时制）。
+        # 分段按钮和底部操作按钮统一尺寸、各自在窗口内居中。
+        state = {"mode": self._cd_mode(c) if c else "duration"}
+        rf = tk.Frame(b, bg=BG)
+        rf.pack(anchor="center", padx=pad, pady=(px(12), 0))
+        bw = px(96)
+        seg = dict(width=bw, height=px(30), radius=px(9), surface=BG,
+                   font=_font(FS["head"]))
+        btn_dur = FlatButton(rf, "目标时长", command=lambda: set_mode("duration"), **seg)
+        btn_dur.pack(side="left")
+        btn_time = FlatButton(rf, "目标时间", command=lambda: set_mode("time"),
+                              **seg)
+        btn_time.pack(side="left", padx=(px(10), 0))
+
+        # 底部操作行先占住 pack 顺序的最后一位；下面切换模式时把内容行
+        # pack 到它前面，避免重新 pack 后跑到确认/取消下方。
+        rb = tk.Frame(b, bg=BG)
+        rb.pack(anchor="center", pady=(px(16), 0))
+
+        # 方式一：时长（分 : 秒）
+        r_dur = tk.Frame(b, bg=BG)
+        tk.Label(r_dur, text="时长", bg=BG, fg=TEXT, font=_font(FS["head"])).pack(side="left")
+        mm = ThemeSpin(r_dur, from_=0, to=999, width=4, format="%02.0f",
                        font=_font(FS["head"]))
         mm.pack(side="left", padx=(px(10), px(2)))
-        tk.Label(r2, text="分", bg=BG, fg=TEXT, font=_font(FS["head"])).pack(side="left")
-        ss = ThemeSpin(r2, from_=0, to=59, width=3, format="%02.0f",
+        tk.Label(r_dur, text="分", bg=BG, fg=TEXT, font=_font(FS["head"])).pack(side="left")
+        ss = ThemeSpin(r_dur, from_=0, to=59, width=3, format="%02.0f",
                        font=_font(FS["head"]))
         ss.pack(side="left", padx=(px(8), px(2)))
-        tk.Label(r2, text="秒", bg=BG, fg=TEXT, font=_font(FS["head"])).pack(side="left")
+        tk.Label(r_dur, text="秒", bg=BG, fg=TEXT, font=_font(FS["head"])).pack(side="left")
         if c:
             rest = max(0, self._countdown_left(c))
             mm.delete(0, "end"); mm.insert(0, "%02d" % (rest // 60))
@@ -6684,12 +6756,68 @@ class Pet(tk.Tk, RoundWin):
             mm.delete(0, "end"); mm.insert(0, "05")
             ss.delete(0, "end"); ss.insert(0, "00")
 
-        def save():
+        # 方式二：目标时间（闹钟式 HH : MM，24 小时制）
+        r_tgt = tk.Frame(b, bg=BG)
+        rr = tk.Frame(r_tgt, bg=BG)
+        rr.pack(fill="x")
+        tk.Label(rr, text="提醒时间", bg=BG, fg=TEXT, font=_font(FS["head"])).pack(side="left")
+        hh = ThemeSpin(rr, from_=0, to=23, width=3, format="%02.0f",
+                       font=_font(FS["head"]))
+        hh.pack(side="left", padx=(px(10), px(2)))
+        tk.Label(rr, text=":", bg=BG, fg=TEXT, font=_font(FS["head"])).pack(side="left")
+        mt = ThemeSpin(rr, from_=0, to=59, width=3, format="%02.0f",
+                       font=_font(FS["head"]))
+        mt.pack(side="left", padx=(px(2), px(6)))
+        hint = tk.Label(r_tgt, text="", bg=BG, fg=SUB,
+                        font=_font(FS["tiny"]), anchor="w", justify="left",
+                        wraplength=px(220))
+        hint.pack(fill="x", pady=(px(4), 0))
+        initial_target = (self._cd_target(c) if c else "") or "09:00"
+        hv, nv = initial_target.split(":")[:2]
+        hh.delete(0, "end"); hh.insert(0, "%02d" % (int(hv) % 24))
+        mt.delete(0, "end"); mt.insert(0, "%02d" % (int(nv) % 60))
+
+        def update_hint():
             try:
-                m = max(0, int(mm.get())); s = max(0, int(ss.get())) % 60
+                target = "%02d:%02d" % (max(0, int(hh.get())) % 24,
+                                        max(0, int(mt.get())) % 60)
             except Exception:
-                m, s = 5, 0
-            total = m * 60 + s
+                target = "09:00"
+            end = self._target_ts(target)
+            local = dt.datetime.fromtimestamp(end)
+            day = "今天" if local.date() == self.today else "明天"
+            hint.config(text="到点提醒：%s %s（24小时制）" % (day, target))
+
+        for sp in (hh, mt):
+            sp.config(command=update_hint)
+            sp.bind("<KeyRelease>", lambda e=None: update_hint())
+
+        def set_mode(mode, initial=False):
+            state["mode"] = mode
+            r_dur.pack_forget()
+            r_tgt.pack_forget()
+            (r_dur if mode == "duration" else r_tgt).pack(
+                before=rb, fill="x", padx=pad, pady=(px(8), 0))
+            for btn, key in ((btn_dur, "duration"), (btn_time, "time")):
+                on = (mode == key)
+                try:
+                    btn.set_colors(ACCENT_C if on else TINT_PAGER,
+                                   ACCENT_C if on else TINT_PAGER_HOVER)
+                    btn.set_fg("#FFFFFF" if on else ACCENT_C)
+                    btn.font = _font(FS["head"], "bold" if on else "normal")
+                    btn.set_text(btn.text)
+                except Exception:
+                    pass
+            if mode == "time":
+                update_hint()
+            if not initial:
+                w.fit_to(None, min_h=px(120), fit_w=True, pad=px(20), bottom_pad=px(14))
+
+        set_mode(state["mode"], initial=True)
+
+        def save():
+            now = time.time()
+            saved_text = ent.get("1.0", "end").strip()
             if c is None:
                 cds = self.cfg.setdefault("countdowns", [])
                 nid = max([int(x.get("id", 0)) for x in cds] or [0]) + 1
@@ -6697,28 +6825,52 @@ class Pet(tk.Tk, RoundWin):
                 cds.append(item)
             else:
                 item = c
-            saved_text = ent.get("1.0", "end").strip()
             item["text"] = "" if saved_text == PH else saved_text
-            item["seconds"] = total          # 到点后「重复」按这个时长重开
-            item["start_ts"] = time.time()
-            item["end_ts"] = item["start_ts"] + total
+            if state["mode"] == "time":
+                try:
+                    target = "%02d:%02d" % (max(0, int(hh.get())) % 24,
+                                            max(0, int(mt.get())) % 60)
+                except Exception:
+                    target = "09:00"
+                end = self._target_ts(target, now)
+                total = max(1, int(end - now))
+                item["mode"] = "time"
+                item["target_time"] = target
+                msg = "已设定提醒：%s  %s" % (target, item["text"] or "（无文字）")
+            else:
+                try:
+                    m = max(0, int(mm.get())); s = max(0, int(ss.get())) % 60
+                except Exception:
+                    m, s = 5, 0
+                total = m * 60 + s
+                end = now + total
+                item["mode"] = "duration"
+                item["target_time"] = ""
+                msg = "倒计时开始：%s  %s" % (self._fmt_left(total), item["text"] or "（无文字）")
+            item["seconds"] = total          # 到点后「重复」按这个时长/目标重开
+            item["start_ts"] = now
+            item["end_ts"] = end
             item["fired"] = ""
             self.save_cfg()
             self._rebuild_modules()
             self._render()
             self._fit()
-            self._toast("倒计时开始：%s  %s" % (self._fmt_left(total), item["text"] or "（无文字）"))
+            self._toast(msg)
             try:
                 w.destroy()
             except Exception:
                 pass
             self._popup = None
 
-        rb = tk.Frame(b, bg=BG); rb.pack(fill="x", padx=pad, pady=(px(14), 0))
-        FlatButton(rb, "保存", command=save, width=px(90), height=px(28),
+        FlatButton(rb, "确认", command=save, width=bw, height=px(30),
                    bg=ACCENT_C, hover=_mix(ACCENT_C, "#000000", 0.15), radius=px(9),
-                   surface=BG, font=_font(FS["head"])).pack(side="right")
-        w.fit_to(None, min_h=px(120), fit_w=True, pad=px(24))
+                   surface=BG, font=_font(FS["head"])).pack(side="left")
+        FlatButton(rb, "取消", command=lambda: (w.destroy(), setattr(self, "_popup", None)),
+                   width=bw, height=px(30),
+                   bg=_mix(ACCENT_C, BG, 0.86), hover=_mix(ACCENT_C, BG, 0.72),
+                   fg=ACCENT_C, radius=px(9), surface=BG,
+                   font=_font(FS["head"])).pack(side="left", padx=(px(10), 0))
+        w.fit_to(None, min_h=px(120), fit_w=True, pad=px(20), bottom_pad=px(14))
 
     def _countdown_tick(self):
         """每秒：刷新倒计时数字；到点弹气泡提醒一次；跨天立即重建「今日待办」。"""
@@ -8850,8 +9002,8 @@ class MiniBar(tk.Toplevel):
             line = " ".join(str(nxt.get("text") or "").split())[:10] or "倒计时"
             self.cv.create_text(cx, px(14), text=line,
                                 fill=TEXT, font=_font(FS["small"]))
-            self.cv.create_text(cx, px(36),
-                                text=self.pet._fmt_left(left),
+            # 胶囊只显示剩余分秒：目标 HH:MM 留给列表/详情，胶囊空间小不堆时间
+            self.cv.create_text(cx, px(36), text=self.pet._fmt_left(left),
                                 fill=ACCENT_C, font=_font(FS["head"], "bold"))
         else:
             self.cv.create_text(cx, px(14), text="倒计时",
