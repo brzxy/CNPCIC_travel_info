@@ -7,7 +7,7 @@ CNPCIC 休假助手 · 出行速览（桌面悬浮窗）
 
 能做什么：
   · 自动找到所在目录（或上级目录）里最新的《TRAVELLING INFORMATION ... .xlsx》
-  · 常驻桌面小窗口，显示今天 / 明天 / 后天谁到达、谁休假；点卡片展开全天完整名单
+  · 常驻桌面小窗口，显示今天 / 明天 / 后天谁到达、谁离开；点卡片展开全天完整名单
   · 把出行表 Excel 直接拖到窗口上即可更新，或点「刷新」重新读取
   · 搜索框查人：中文、拼音、部分匹配都行；粘贴整段名单可批量查「谁在谁不在」
   · 查到的人会自动记住中文名，之后名单里就显示中文
@@ -1905,7 +1905,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v6"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121403         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026121501         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -2642,7 +2642,7 @@ class FlatButton(tk.Canvas):
 
     def __init__(self, master, text="", command=None, width=64, height=28,
                  bg=ACCENT, fg="#FFFFFF", hover=None, radius=8, font=None,
-                 surface=BG, badge=False):
+                 surface=BG, badge=False, icon=None):
         # surface = 按钮所在背景色：圆角外露出的四角用 surface 填充，和背景融为一体
         # （之前用按钮自身色当底色，结果四角也是按钮色 -> 看起来是方块）。
         # surface 可以是「按按钮高度取渐变色」的函数（标题栏按钮用），
@@ -2667,9 +2667,13 @@ class FlatButton(tk.Canvas):
         self.font = font or _font(FS["small"])
         self.surface = surface
         self._cur = bg
+        # 矢量图标：gear（齿轮）/ min（最小化）/ close（关闭）。悬停走轻量动画。
+        self.icon = icon
+        self._icon_t = 0.0              # 0=常态 1=悬停末态，动画只推进这一个数
+        self._icon_gen = 0              # 动画代次，快速进出时不叠帧
         self.bind("<Configure>", lambda e=None: self._draw())
-        self.bind("<Enter>", lambda e=None: self._set(self.hover))
-        self.bind("<Leave>", lambda e=None: self._set(self.base))
+        self.bind("<Enter>", lambda e=None: self._set(self.hover, True))
+        self.bind("<Leave>", lambda e=None: self._set(self.base, False))
         self.bind("<ButtonRelease-1>", self._click)
 
     def set_colors(self, base, hover=None):
@@ -2709,9 +2713,24 @@ class FlatButton(tk.Canvas):
         except Exception:
             pass
 
-    def _set(self, color):
-        """悬停/离开：用极短 tween 过渡，比瞬变更顺（自终止，无常驻定时器）。"""
-        self._tween_to(color)
+    def _set(self, color, hovering=None):
+        """悬停/离开：颜色过渡 + 图标动画合并为一条时间动画，只推进一个进度值。"""
+        target_t = 1.0 if hovering else 0.0
+        gen = getattr(self, "_tween_gen", 0) + 1
+        self._tween_gen = gen
+        start_color = self._cur or color
+        start_t = getattr(self, "_icon_t", 0.0)
+        def frame(t):
+            if getattr(self, "_tween_gen", 0) != gen:
+                return
+            self._icon_t = start_t + (target_t - start_t) * t
+            self._set_color(_mix(start_color, color, t))
+        def done():
+            if getattr(self, "_tween_gen", 0) == gen:
+                self._icon_t = target_t
+                self._set_color(color)
+        animate_value(self, 0.0, 1.0, 56, frame, on_done=done,
+                      ease=smoothstep, interval=14)
 
     def _tween_to(self, target, steps=4, interval=14):
         """主题色过渡：同一控件只保留最新一条动画，快速划进划出不叠帧。
@@ -2739,8 +2758,45 @@ class FlatButton(tk.Canvas):
         except Exception:
             pass
 
+    def _draw_icon(self, w, h):
+        """矢量图标：齿轮 / 最小化 / 关闭。t=_icon_t 只做旋转与缩放，每帧轻量重画。"""
+        t = getattr(self, "_icon_t", 0.0)
+        cx, cy = w // 2.0, h // 2.0
+        fg = self.fg
+        if self.icon == "gear":
+            # 齿轮：外圈 8 齿 + 中心圆孔。悬停顺时针转 30°（旋转动画）。
+            r = min(w, h) * 0.30
+            rin = r * 0.62
+            teeth, step = 8, 2 * math.pi / 8
+            ang = t * math.pi / 6
+            pts = []
+            for i in range(teeth):
+                a = ang + i * step
+                for da, rr in ((-0.30, rin), (-0.16, r), (0.16, r), (0.30, rin)):
+                    pts += [cx + rr * math.cos(a + da), cy + rr * math.sin(a + da)]
+            self.create_polygon(pts, fill=fg, outline="")
+            hr = r * 0.26
+            self.create_oval(cx - hr, cy - hr, cx + hr, cy + hr,
+                             fill=self._cur, outline="")
+        elif self.icon == "min":
+            # 最小化：一条横线；悬停时略微加长（纯几何，不碰布局）。
+            half = min(w, h) * (0.20 + 0.05 * t)
+            lw = 2
+            self.create_line(cx - half, cy, cx + half, cy, fill=fg, width=lw)
+        elif self.icon == "close":
+            # 关闭：两条线固定相差 90°，整体随悬停进度转满 90°（✕ → ＋ → ✕）。
+            # 关键是把两笔当作一个刚体一起旋转，不能各自绕中心改斜率：
+            # 原来的写法在末态把两笔转成同一条竖线，中途还会变成 70° 的扁 ✕。
+            # 旋转的同时轻微放大（19%→23% 半长），缩放只改两笔长度，不改夹角。
+            half = min(w, h) * (0.19 + 0.04 * t)
+            ang = math.pi / 4 + t * math.pi / 2
+            for a in (ang, ang + math.pi / 2):
+                self.create_line(cx - half * math.cos(a), cy - half * math.sin(a),
+                                 cx + half * math.cos(a), cy + half * math.sin(a),
+                                 fill=fg, width=2)
+
     def _click(self, event):
-        self._set(self.base)
+        self._set(self.base, False)
         if self.command:
             self.command()
 
@@ -2771,7 +2827,10 @@ class FlatButton(tk.Canvas):
                     pass
             self.create_polygon(round_polygon(1, 1, w - 1, h - 1, self.radius),
                                 fill=self._cur, outline="", smooth=1)
-            self.create_text(w // 2, h // 2, text=self.text, fill=self.fg, font=self.font)
+            if self.icon:
+                self._draw_icon(w, h)
+            else:
+                self.create_text(w // 2, h // 2, text=self.text, fill=self.fg, font=self.font)
             if self.badge:
                 r = px(5)
                 bx, by = w - r - px(3), r + px(2)
@@ -3282,7 +3341,11 @@ class Popup(tk.Toplevel, RoundWin):
         tk.Toplevel.__init__(self, master)
         self.pet = master
         self.on_close = on_close
-        sz = (master.cfg.get("popup_sizes") or {}).get(self.__class__.__name__)
+        # 尺寸记忆必须按窗口标题分开：所有二级窗都是 Popup 类，
+        # 旧版统一用类名当 key，导致拖过一次「人员详情」后，功能菜单、提醒窗
+        # 全都继承同一个尺寸，才出现大片空白。旧的类名 key 不再读取。
+        self.size_key = "Popup:" + str(title)
+        sz = (master.cfg.get("popup_sizes") or {}).get(self.size_key)
         if sz and len(sz) == 2:
             w, h = int(sz[0]), int(sz[1])
         self._init_win(w, h, title, pos=self._popup_pos(master, w, h), close_cmd=self.close)
@@ -3291,18 +3354,32 @@ class Popup(tk.Toplevel, RoundWin):
 
     @staticmethod
     def _popup_pos(master, w, h):
-        """优先放在主窗口左侧，放不下就放右侧，并保证不出屏幕。"""
+        """默认贴在主窗口旁边（先左后右），两侧都放不下时选遮挡更少的一侧。"""
         sw, sh = master.winfo_screenwidth(), master.winfo_screenheight()
-        x = master.winfo_x() - w - px(10)
-        if x < 4:
-            x = master.winfo_x() + master.W + px(10)
-        if x + w > sw:
-            x = max(4, sw - w - px(8))
-        y = max(px(18), min(master.winfo_y(), sh - h - px(20)))
-        return clamp(x, 4, max(4, sw - w - 4)), clamp(y, 0, max(0, sh - h - 8))
+        mx, my = master.winfo_x(), master.winfo_y()
+        mw = getattr(master, "W", master.winfo_width())
+        mh = getattr(master, "H", master.winfo_height())
+        gap = px(10)
+        left = mx - w - gap
+        right = mx + mw + gap
+        y = clamp(my + (mh - h) // 2, px(18), max(px(18), sh - h - px(18)))
+        if left >= 4:
+            x = left
+        elif right + w <= sw - 4:
+            x = right
+        else:
+            # 两侧都不够：夹紧后比较与主窗口的重叠面积，选遮挡小的一边。
+            xl = clamp(left, 4, max(4, sw - w - 4))
+            xr = clamp(right, 4, max(4, sw - w - 4))
+            def overlap(x0):
+                ow = max(0, min(x0 + w, mx + mw) - max(x0, mx))
+                oh = max(0, min(y + h, my + mh) - max(y, my))
+                return ow * oh
+            x = xl if overlap(xl) <= overlap(xr) else xr
+        return x, clamp(y, 0, max(0, sh - h - 8))
 
     def fit_to(self, body_h=None, max_ratio=0.82, min_h=None, fit_w=False, pad=None,
-               shrink=False):
+               shrink=False, bottom_pad=None):
         """按正文实际尺寸调整弹窗，让内容尽量不用滚动、也不会挤到一块。
 
         body_h 省略时在 update 之后再测正文真实高度：窗口刚创建时
@@ -3310,6 +3387,8 @@ class Popup(tk.Toplevel, RoundWin):
         fit_w=True 时同时按正文宽度撑开窗口（字号调大后尤其重要），
         并限制在屏幕范围内；位置也重新 clamp，避免撑大后跑出屏幕。
         pad 控制正文下方留白（默认 52px），内容少的小窗可传更小值收紧。
+        bottom_pad 控制 body 本身底部预留（默认 BOTTOM_PAD）：pad 收得很小时
+        同步减小它，避免把最后一行按钮裁掉。
         shrink=True 时宽度随内容一起收回去（默认只撑大不缩小）。
         """
         self.update_idletasks()
@@ -3328,14 +3407,23 @@ class Popup(tk.Toplevel, RoundWin):
         # 用户手动拖大过的尺寸作为下限保留：内容再多也放得下，又不会被自动收回
         h = int(clamp(max(h, int(getattr(self, "_user_h", 0) or 0)), lo, max_h))
         w = int(clamp(max(w, int(getattr(self, "_user_w", 0) or 0)), px(200), sw - px(16)))
-        x = clamp(self.winfo_x(), 4, max(4, sw - w - 4))
-        y = clamp(self.winfo_y(), 0, max(0, sh - h - 8))
+        # 用意图坐标，不用 winfo_x/y：弹窗还没映射时 winfo_x() 可能是 0，
+        # 一调 fit_to 就会被夹到屏幕左上角，丢掉「贴在主窗旁边」的初始位置。
+        x = getattr(self, "_x", None)
+        y = getattr(self, "_y", None)
+        if x is None:
+            x = self.winfo_x()
+        if y is None:
+            y = self.winfo_y()
+        x = clamp(int(x), 4, max(4, sw - w - 4))
+        y = clamp(int(y), 0, max(0, sh - h - 8))
         self.geometry("%dx%d+%d+%d" % (w, h, x, y))
         self.W, self.H = w, h
         self._x, self._y = x, y      # 同步意图坐标：pop_in 动画帧按它定位，否则会把窗口挪回旧位置
         top = px(HEAD_H) - 1
+        bp = BOTTOM_PAD if bottom_pad is None else bottom_pad
         self.body.place(x=self.M, y=top + self.M, width=w - 2 * self.M,
-                        height=h - top - 2 * self.M - BOTTOM_PAD)
+                        height=h - top - 2 * self.M - bp)
         self._paint()
 
     def close(self):
@@ -3347,7 +3435,7 @@ class Popup(tk.Toplevel, RoundWin):
 # ============================================================ 主窗口
 # ======================== 界面业务窗口 · 设置 ========================
 class SettingsWin(tk.Toplevel, RoundWin):
-    """标题栏右键弹出的设置窗口（所有可调项集中在这里）。"""
+    """从齿轮菜单「更多设置」打开的二级窗口（所有可调项集中在这里）。"""
 
     def __init__(self, pet):
         tk.Toplevel.__init__(self, pet)
@@ -3359,7 +3447,7 @@ class SettingsWin(tk.Toplevel, RoundWin):
             w, h = int(sz[0]), int(sz[1])
         x = clamp(pet.winfo_x() + px(24), 0, max(0, pet.winfo_screenwidth() - w - 4))
         y = clamp(pet.winfo_y() + px(10), 0, max(0, pet.winfo_screenheight() - h - 4))
-        self._init_win(w, h, "设置", pos=(x, y), close_cmd=self.destroy)
+        self._init_win(w, h, "更多设置", pos=(x, y), close_cmd=self.destroy)
         self._build()
         pop_in(self, level=alpha_level(pet))
         self.after(120, self._silent_badge_check)
@@ -3561,7 +3649,7 @@ class SettingsWin(tk.Toplevel, RoundWin):
             pass
 
     def _set_badge(self, on=True):
-        """两处红点同步：设置页按钮 + 主界面标题栏「设置」按钮。"""
+        """两处红点同步：更多设置页按钮 + 主界面标题栏齿轮按钮。"""
         self._set_update_badge(on)
         self.pet._set_badge(on)
 
@@ -3914,7 +4002,7 @@ class Pet(tk.Tk, RoundWin):
             self.after(80, self._reapply_topmost)
 
     def _on_header_right(self, event):
-        """标题栏右键 -> 打开设置（只有点在标题栏区域才触发，避免误触正文）。"""
+        """标题栏右键 -> 打开「更多设置」（只有点在标题栏区域才触发，避免误触正文）。"""
         if event.y <= self.M + px(HEAD_H):
             self.open_settings()
 
@@ -3945,9 +4033,7 @@ class Pet(tk.Tk, RoundWin):
         apply_theme(self.cfg)
         self._apply_always_top()
         try:
-            self.btn_refresh.set_colors(HEAD_BTN_C, HEAD_BTN_HOVER_C)
             self.btn_cleanup.set_colors(HEAD_BTN_C, HEAD_BTN_HOVER_C)
-            self.btn_settings.set_colors(HEAD_BTN_C, HEAD_BTN_HOVER_C)
             self.btn_mini.set_colors(HEAD_BTN_C, HEAD_BTN_HOVER_C)
             self._close_btn.set_colors(HEAD_BTN_C, RED)
             self.btn_query.set_colors(ACCENT_C, _mix(ACCENT_C, "#000000", 0.12))
@@ -3957,8 +4043,7 @@ class Pet(tk.Tk, RoundWin):
         # 标题栏按钮四角底色要跟着渐变重算，否则换主题色后会露出色差三角。
         # 注意必须传「取色函数」_header_surface：传某个固定颜色（哪怕是渐变中段色）
         # 会把函数覆盖掉，之后按钮就再也跟不上渐变——换主题色时四角会重新露出来。
-        for b in (self.btn_refresh, self.btn_cleanup, self.btn_settings,
-                  self.btn_mini, self._close_btn):
+        for b in (self.btn_cleanup, self.btn_mini, self._close_btn):
             try:
                 b.set_surface(_header_surface)
             except Exception:
@@ -4021,6 +4106,30 @@ class Pet(tk.Tk, RoundWin):
         except Exception:
             pass
 
+    def _pulse_source(self):
+        """刷新反馈：数据源卡描边做一次主题色呼吸（替代旧的标题栏刷新按钮脉冲）。"""
+        try:
+            card = getattr(self, "foot_card", None)
+            if card is None or not card.winfo_exists():
+                return
+            gen = getattr(self, "_src_pulse_gen", 0) + 1
+            self._src_pulse_gen = gen
+            base = TINT_FOOT_BD
+            hi = ACCENT_C
+            def frame(p):
+                if getattr(self, "_src_pulse_gen", 0) != gen:
+                    return
+                card.outline = card._outline = _mix(base, hi, abs(math.sin(math.pi * p)))
+                card._redraw()
+            def done():
+                if getattr(self, "_src_pulse_gen", 0) == gen:
+                    card.outline = card._outline = base
+                    card._redraw()
+            animate_value(self, 0.0, 1.0, 520, frame, on_done=done,
+                          ease=None, interval=16)
+        except Exception:
+            pass
+
     def _safe_after(self, delay, cb):
         """后台线程回调 UI：窗口已关/主循环退出时静默丢弃。"""
         try:
@@ -4029,9 +4138,9 @@ class Pet(tk.Tk, RoundWin):
             pass
 
     def _set_badge(self, on=True):
-        """有新版时点亮标题栏「设置」按钮，并同步当前打开的设置页。"""
+        """有新版时点亮标题栏齿轮按钮，并同步当前打开的设置页。"""
         try:
-            self.btn_settings.set_badge(on)
+            self.btn_cleanup.set_badge(on)
         except Exception:
             pass
         sw = getattr(self, "_settings_win", None)
@@ -4083,7 +4192,7 @@ class Pet(tk.Tk, RoundWin):
         self._schedule_badge_refresh()     # 续接写在 try 外，异常不掉线
 
     def open_settings(self):
-        """标题栏右键打开的设置窗口（设置项都集中在这里）。"""
+        """打开二级「更多设置」窗口（设置项都集中在这里）。"""
         if getattr(self, "_settings_win", None) and self._settings_win.winfo_exists():
             self._settings_win.lift()
             return
@@ -4258,36 +4367,32 @@ class Pet(tk.Tk, RoundWin):
 
     # ------------------------------------------------ 构建
     def _init_extra(self):
-        """标题栏按钮：刷新 / 功能；右侧最小化。标题文字去掉，左侧只留日期星期。"""
-        self.btn_refresh = FlatButton(self.cv, "刷新", command=self._on_refresh,
-                                      width=px(46), height=px(26), bg=HEAD_BTN_C,
+        """标题栏：左侧日期星期；右侧齿轮（功能+更多设置）/ 最小化 / 关闭，等距成组。"""
+        # 刷新已并入数据源卡菜单；功能+设置合并为单个齿轮入口，设置放进功能菜单的「更多设置」。
+        self.btn_cleanup = FlatButton(self.cv, "", command=self.show_more,
+                                      width=px(28), height=px(26), bg=HEAD_BTN_C,
                                       hover=HEAD_BTN_HOVER_C, radius=px(13), surface=_header_surface,
-                                      font=_font(FS["small"]))
-        Tooltip(self.btn_refresh, "点我重新读取出行表\n把出行信息 Excel 拖到窗口上也可以刷新")
-        self.btn_cleanup = FlatButton(self.cv, "功能", command=self.show_more,
-                                      width=px(46), height=px(26), bg=HEAD_BTN_C,
-                                      hover=HEAD_BTN_HOVER_C, radius=px(13), surface=_header_surface,
-                                      font=_font(FS["small"]))
-        Tooltip(self.btn_cleanup, "功能模块：管理久离人员 / 出行速览 / 便签 / 倒计时")
-        self.btn_settings = FlatButton(self.cv, "设置", command=self.open_settings,
-                                       width=px(46), height=px(26), bg=HEAD_BTN_C,
-                                       hover=HEAD_BTN_HOVER_C, radius=px(13), surface=_header_surface,
-                                       font=_font(FS["small"]))
-        Tooltip(self.btn_settings, "字体大小 / 主题色 / 置顶 / 开机自启 / 检查更新")
-        self.btn_mini = FlatButton(self.cv, "—", command=self.minimize,
+                                      font=_font(FS["small"]), icon="gear")
+        Tooltip(self.btn_cleanup, "功能 / 更多设置：模块开关、主题色、字体、置顶、检查更新")
+        self.btn_mini = FlatButton(self.cv, "", command=self.minimize,
                                    width=px(28), height=px(26), bg=HEAD_BTN_C,
                                    hover=HEAD_BTN_HOVER_C, radius=px(13), surface=_header_surface,
-                                   font=_font(FS["small"]))
+                                   font=_font(FS["small"]), icon="min")
+        # 主窗关闭按钮改为矢量图标 + 悬停旋转动画（其余弹窗仍保留 ✕ 文字）。
+        self._close_btn.icon = "close"
+        self._close_btn.text = ""
+        self._close_btn._draw()
 
     def _paint_extra(self):
-        """标题栏只画日期+星期（不再写「出行速览」），再排刷新/功能/最小化。"""
+        """标题栏：左日期；右侧齿轮/最小化/关闭按窗口宽度贴右等距，拉宽时整组右移。"""
         y = self.M + px(HEAD_H) // 2
+        # 日期略放大到与右侧图标按钮同一视觉高度，仍沿按钮中线排列。
         self.cv.create_text(self.M + px(16), y, text=fmt_date_cn(self.today),
-                            anchor="w", fill="#CFE0FF", font=_font(FS["small"]))
-        self.cv.create_window(self.M + px(118), y, window=self.btn_refresh)
-        self.cv.create_window(self.M + px(174), y, window=self.btn_cleanup)
-        self.cv.create_window(self.M + px(228), y, window=self.btn_settings)
-        self.cv.create_window(self.W - self.M - px(64), y, window=self.btn_mini)
+                            anchor="w", fill="#CFE0FF", font=_font(FS["head"], "bold"))
+        right = self.W - self.M
+        self.cv.create_window(right - px(104), y, window=self.btn_cleanup)
+        self.cv.create_window(right - px(64), y, window=self.btn_mini)
+        # 关闭按钮由父类 _paint 放在 right - px(24)，三者间距 40px，成组贴右。
 
     def _build_body(self):
         b = self.body
@@ -4371,7 +4476,7 @@ class Pet(tk.Tk, RoundWin):
         arr_v = tk.Label(card, text="—", bg=CARD, fg=TEXT, font=_font(FS["body"]), anchor="w")
         arr_v.place(x=px(46), y=ay - px(1), width=w - px(58), height=px(20))
 
-        lb_dep = tk.Label(card, text="休假", bg=CARD, fg=ORANGE, font=_font(FS["small"]), anchor="w")
+        lb_dep = tk.Label(card, text="离开", bg=CARD, fg=ORANGE, font=_font(FS["small"]), anchor="w")
         lb_dep.place(x=px(12), y=dy, width=px(30), height=px(16))
         dep_v = tk.Label(card, text="—", bg=CARD, fg=TEXT, font=_font(FS["body"]), anchor="w")
         dep_v.place(x=px(46), y=dy - px(1), width=w - px(58), height=px(20))
@@ -4382,7 +4487,7 @@ class Pet(tk.Tk, RoundWin):
             for lb in labels:
                 lb.bind("<Button-1>", lambda e, k=key: self.show_day_list(k))
                 lb.config(cursor="hand2")
-        # 翻牌时要用到的原始位置：静态标签（到达/休假）也要一起翻，否则翻的时候它们不动
+        # 翻牌时要用到的原始位置：静态标签（到达/离开）也要一起翻，否则翻的时候它们不动
         flip = []
         outer_geo = [title, badge, arr_v, dep_v, lb_arr, lb_dep]
         for wd in outer_geo:
@@ -4402,7 +4507,7 @@ class Pet(tk.Tk, RoundWin):
                 return "无"
             show = [self.display(n) for n in names[:12]]
             return "、".join(show) + (" 等 %d 人" % len(names) if len(names) > 12 else "")
-        return "到达 %d 人：%s\n休假 %d 人：%s" % (len(arr), fmt(arr), len(dep), fmt(dep))
+        return "到达 %d 人：%s\n离开 %d 人：%s" % (len(arr), fmt(arr), len(dep), fmt(dep))
 
     # ------------------------------------------------ 拖动（整个窗口都能拖）
     def _enable_drag_move(self):
@@ -4574,7 +4679,8 @@ class Pet(tk.Tk, RoundWin):
             self._paint()             # 补画拖拽中挂起的圆角/标题栏（宽度变了也要重画）
         else:
             sizes = dict(self.cfg.get("popup_sizes") or {})
-            sizes[tl.__class__.__name__] = [int(w), int(h)]
+            # Popup 按标题分开记；其它窗口（设置、胶囊、气泡）仍按类名记。
+            sizes[getattr(tl, "size_key", tl.__class__.__name__)] = [int(w), int(h)]
             self.cfg["popup_sizes"] = sizes
             tl._user_w, tl._user_h = int(w), int(h)
             self.save_cfg()
@@ -4706,10 +4812,11 @@ class Pet(tk.Tk, RoundWin):
             m.grab_release()
 
     def _source_menu(self, event):
-        """数据源一栏左键/右键 -> 弹出「查看数据源表」菜单。"""
+        """数据源一栏左键/右键 -> 弹出「查看数据源表 / 刷新」菜单。"""
         m = tk.Menu(self, tearoff=0, font=_font(FS["small"]), bg=BG, fg=TEXT,
                     activebackground="#EEF2FF", activeforeground=TEXT)
         m.add_command(label="查看数据源表", command=self._open_data_source)
+        m.add_command(label="刷新", command=self._on_refresh)
         try:
             m.tk_popup(event.x_root, event.y_root)
         finally:
@@ -5052,8 +5159,8 @@ class Pet(tk.Tk, RoundWin):
 
     # ------------------------------------------------ Outlook 取表（后台线程，失败一律静默）
     def _on_refresh(self, _e=None):
-        """点「刷新」：先从 Outlook 取最新表（取到会自动再刷一次），再读本地文件。"""
-        self._pulse(self.btn_refresh)
+        """刷新（数据源菜单里）：数据源卡闪一下，先从 Outlook 取表，再读本地文件。"""
+        self._pulse_source()
         self.fetch_outlook_async()
         self.refresh(force=True, async_=True)
 
@@ -5181,7 +5288,8 @@ class Pet(tk.Tk, RoundWin):
             self.foot_file.config(text="数据源：%s" % (short or "未找到出行表"))
         if self.foot_stat:
             self.foot_stat.config(text="在岗 %d · 休假 %d · 不计入统计 %d" % (on, off, not_counted))
-        tip = "完整文件名：%s" % (fname or "—")
+        tip = "左键数据源：查看数据源表 / 刷新"
+        tip += "\n完整文件名：%s" % (fname or "—")
         tip += "\n在岗/休假按出行表最后一条记录推算（到达=在岗，离开=休假）"
         tip += "\n不计入统计 = 离开已超 %d 天（红色「已离开」）%d 人 + 已「不再记录」隐藏 %d 人" % (
             self.abnormal_days, gone, len(self.hidden))
@@ -5275,13 +5383,13 @@ class Pet(tk.Tk, RoundWin):
     }
 
     def show_more(self):
-        """标题栏「功能」-> 四项同款整行按钮；三态用底色/字色/粗体区分，悬浮提示说明下一步。"""
+        """标题栏齿轮 -> 模块三态按钮 + 分隔线 + 「更多设置」（原独立设置页并入此处）。"""
         if self._popup and self._popup.winfo_exists():
             try:
                 self._popup.destroy()
             except Exception:
                 pass
-        w = Popup(self, "功能", px(212), px(224))
+        w = Popup(self, "功能", px(212), px(276))
         self._popup = w
         b = w.body
         pad = px(14)
@@ -5303,8 +5411,26 @@ class Pet(tk.Tk, RoundWin):
         for key in ("travel", "memo", "alarm"):
             row(self.MODULE_NAMES[key], self._module_state(key),
                 lambda k=key: self._cycle_module(k))
+        # 分隔线：把「模块开关」和「系统设置」两类操作视觉分开
+        sep = tk.Frame(b, bg=_mix(BG, TEXT, 0.12), height=1)
+        sep.pack(fill="x", padx=pad, pady=(px(10), px(2)))
+
+        def open_more_settings():
+            # 关掉本菜单，再打开独立设置窗（与新版本红点同步的是设置页自身）
+            try:
+                if self._popup and self._popup.winfo_exists():
+                    self._popup.destroy()
+            except Exception:
+                pass
+            self._popup = None
+            self.open_settings()
+
+        row("更多设置", command=open_more_settings)
         b.update_idletasks()
-        w.fit_to(b.winfo_reqheight(), min_h=px(120))
+        # 这个菜单只有五行，按正文实测高度收紧底部留白，别留一大片空白。
+        # pad 收到 16px 时同步减小 body 底部预留，保证最后一行不被裁掉。
+        w.fit_to(b.winfo_reqheight(), min_h=px(120),
+                 pad=px(16), bottom_pad=px(14))
 
     def _cycle_module(self, key):
         """三态循环：未启用 -> 上主页面 -> 激活桌面胶囊 -> 关闭（两处一起撤）。"""
@@ -5695,7 +5821,8 @@ class Pet(tk.Tk, RoundWin):
                        bg=BG, width=self.cw, height=h)
         fc.pack(fill="x")
         y1, y2 = (px(4), px(21)) if compact else (px(7), px(25))
-        bw = px(78) if not compact else 0
+        # 数据源卡不再放「数据检查」按钮（用户基本不用），文件名占满整行宽度。
+        bw = 0
         self.foot_file = tk.Label(fc, text="", bg=TINT_FOOT, fg="#3C4A5C",
                                   font=_font(FS["small"]), anchor="w")
         self.foot_file.place(x=px(12), y=y1, width=self.cw - px(24) - bw, height=px(16))
@@ -5703,14 +5830,7 @@ class Pet(tk.Tk, RoundWin):
                                   font=_font(FS["small"], "bold"), anchor="w")
         self.foot_stat.place(x=px(12), y=y2, width=self.cw - px(24), height=px(16))
         self.foot_card = fc
-        # v6：大模块数据源卡片右侧的检查状态入口（小模块空间窄，不放按钮）
         self._check_btn = None
-        if not compact:
-            self._check_btn = FlatButton(
-                fc, "数据检查", command=self._show_anomalies,
-                width=bw, height=px(16), bg=TINT_PAGER, hover=TINT_PAGER_HOVER,
-                fg=SUB, radius=px(7), surface=TINT_FOOT, font=_font(FS["small"]))
-            self._check_btn.place(x=max(px(6), self.cw - px(12) - bw), y=y1)
         for wd in (fc, self.foot_file, self.foot_stat):
             wd.bind("<Button-3>", self._source_menu)
             wd.bind("<Button-1>", self._source_menu)
@@ -7992,70 +8112,158 @@ class Pet(tk.Tk, RoundWin):
                 self._person_row(sc.inner, nm, BG, self.book.get(nm))
 
         group("到达", arr, GREEN)
-        group("休假", dep, ORANGE)
+        group("离开", dep, ORANGE)
 
         # 月历/日卡联动：同一天要做的便签待办。用 _note_due_today 判定（周重复、日期锚点
         # 都复用同一套规则）；已完成的也列出并打勾，方便回看当天工作安排。
-        due_notes = []
-        for n in (self.cfg.get("notes") or []):
-            if not str(n.get("text") or "").strip():
-                continue
-            probe = dict(n)
-            probe["done"] = False       # 到期判定不受完成状态影响，完成状态只反映在展示上
-            if self._note_due_today(probe, day):
-                due_notes.append(n)
-        tk.Label(sc.inner, text="当天待办 %d 项" % len(due_notes), bg=BG, fg=ACCENT_C,
-                 font=_font(FS["body"], "bold"), anchor="w").pack(fill="x", pady=(px(8), px(2)))
-        if not due_notes:
-            tk.Label(sc.inner, text="—", bg=BG, fg=SUB,
-                     font=_font(FS["body"]), anchor="w").pack(fill="x", padx=px(8))
-        for n in due_notes:
-            row = tk.Frame(sc.inner, bg=BG)
-            row.pack(fill="x", pady=px(1))
-            dot = tk.Canvas(row, width=px(10), height=px(14), bg=BG, highlightthickness=0)
-            dot.pack(side="left", padx=(px(8), px(4)))
-            dot.create_oval(px(1), px(3), px(9), px(11),
-                            fill=n.get("color") or ACCENT_C, outline="")
-            done = bool(n.get("done"))
-            tk.Label(row, text=str(n.get("text") or ""), bg=BG,
-                     fg=SUB if done else TEXT, font=_font(FS["small"]),
-                     anchor="w").pack(side="left")
-            if done:
-                tk.Label(row, text="✓", bg=BG, fg=GREEN,
-                         font=_font(FS["small"]), anchor="e").pack(side="right")
+        # 新建的待办直接写入便签系统（cfg notes，date=所点日期），这里即时刷新列表。
+        def new_todo():
+            notes = self.cfg.setdefault("notes", [])
+            nid = max([int(n.get("id", 0)) for n in notes] or [0]) + 1
+            color = self.NOTE_COLORS[len(notes) % len(self.NOTE_COLORS)]
+            note = {"id": nid, "text": "", "date": day.strftime("%Y-%m-%d"), "color": color}
+            notes.append(note)
+            self.save_cfg()
+            self._rebuild_modules()
+            self._render()
+            self._fit()
+            render_todos()
+            self.after_idle(fit_popup)
+            # 弹出文本输入框，让用户直接填内容；留空也不会留下空便签
+            inp = Popup(self, "新建待办 · %s" % day.strftime("%m-%d"), px(276), px(132))
+            ib = inp.body
+            pad = px(14)
+            tk.Label(ib, text="在这一天添加待办", bg=BG, fg=TEXT,
+                     font=_font(FS["head"])).pack(anchor="w", padx=pad, pady=(px(10), 0))
+            box = tk.Frame(ib, bg=BORDER, bd=0)
+            box.pack(fill="x", padx=pad, pady=(px(4), 0))
+            ent = tk.Text(box, height=2, width=20, bd=0, relief="flat", font=_font(FS["small"]),
+                          bg=CARD, fg=TEXT, insertbackground=ACCENT_C, wrap="word",
+                          highlightthickness=0)
+            ent.pack(fill="x", padx=1, pady=1)
+            ent.focus_set()
+            PH = "输入待办内容…"
+            ent.configure(fg=SUB)
+            ent.insert("1.0", PH)
+            ent.bind("<FocusIn>", lambda e: (
+                ent.delete("1.0", "end"), ent.configure(fg=TEXT)) if ent.get("1.0", "end").strip() == PH else None)
 
-        sc.bind_wheel()
-        w.update_idletasks()
-        # inner 是 Canvas 的 window item，直接 winfo_reqheight() 经常偏小（Canvas 还没把
-        # window item 高度同步过来），人多时尤其明显，导致窗口被截断。改为遍历每个子控件
-        # 累加真实高度（每个子控件的 winfo_reqheight 是可靠的）。
-        content_h = sc.measure_content()
-        sh = self.winfo_screenheight()
-        top = px(HEAD_H) - 1
-        pad = px(6) + px(8)
-        # 正文区最大可用高度 = 屏幕 82% 减去标题栏 + 四周留白 + 底部圆角留白
-        # （2*w.M 是左右 shadow 边距，必须扣掉，否则列表会高出 body 一个边距而被截断）
-        max_list = int(sh * 0.82) - top - 2 * w.M - BOTTOM_PAD - pad
-        # 列表高度最多占满正文区，超出时 Scrollbar 自然出现
-        list_h = max(px(80), min(content_h, max_list))
-        sc.set_height(list_h)
-        # 显式把滚动域设为真实内容高度：内容超出时滚动条出现、可滚到底；
-        # 内容不多时 scrollregion == 可视高度，滚动条自动隐藏。
-        try:
-            sc.cv.configure(scrollregion=(0, 0, sc._sw - sc._bar_w, content_h))
-        except Exception:
-            pass
-        # 关键修复：把算出的列表高度真正应用到「窗口」上（之前只改了 ScrollBody、
-        # 没改窗口本身，列表被撑高后溢出弹窗被截断）。与 show_batch 一致，直接重设
-        # geometry + body 尺寸并重新绘制圆角。
-        total_h = int(clamp(list_h + pad + top + 2 * w.M + BOTTOM_PAD, px(220), sh * 0.82))
-        x = w.winfo_x()
-        y = clamp(w.winfo_y(), 0, max(0, sh - total_h - 8))
-        w.geometry("%dx%d+%d+%d" % (w.W, total_h, x, y))
-        w.H = total_h
-        w.body.place(x=w.M, y=top + w.M, width=w.W - 2 * w.M,
-                     height=total_h - top - 2 * w.M - BOTTOM_PAD)
-        w._paint()
+            def finish(delete=False):
+                txt = ent.get("1.0", "end").strip()
+                if not txt or txt == PH:
+                    if delete and note in (self.cfg.get("notes") or []):
+                        (self.cfg.get("notes") or []).remove(note)
+                        self.save_cfg()
+                        self._rebuild_modules()
+                        self._render()
+                        self._fit()
+                        render_todos()
+                        self.after_idle(fit_popup)
+                else:
+                    note["text"] = txt
+                    self._cancel_note_save()
+                    self.save_cfg()
+                    self._rebuild_modules()
+                    self._render()
+                    self._fit()
+                    render_todos()
+                    self.after_idle(fit_popup)
+                    self._toast("已加入 %s 待办" % day.strftime("%m-%d"))
+                try:
+                    inp.destroy()
+                except Exception:
+                    pass
+
+            rb = tk.Frame(ib, bg=BG); rb.pack(fill="x", padx=pad, pady=(px(10), 0))
+            FlatButton(rb, "取消", command=lambda: finish(True), width=px(72), height=px(26),
+                       bg=_mix(ACCENT_C, BG, 0.86), hover=_mix(ACCENT_C, BG, 0.72),
+                       fg=ACCENT_C, radius=px(8), surface=BG,
+                       font=_font(FS["small"])).pack(side="right")
+            FlatButton(rb, "添加", command=finish, width=px(72), height=px(26),
+                       bg=ACCENT_C, hover=_mix(ACCENT_C, "#000000", 0.15),
+                       radius=px(8), surface=BG,
+                       font=_font(FS["small"])).pack(side="right", padx=(0, px(6)))
+            ent.bind("<Return>", lambda e: (finish(), "break")[1])
+            inp.fit_to(None, min_h=px(112), fit_w=True, pad=px(24))
+
+        def render_todos():
+            for ch in list(todo_holder.winfo_children()):
+                ch.destroy()
+            due_notes = []
+            for n in (self.cfg.get("notes") or []):
+                if not str(n.get("text") or "").strip():
+                    continue
+                probe = dict(n)
+                probe["done"] = False       # 到期判定不受完成状态影响，完成状态只反映在展示上
+                if self._note_due_today(probe, day):
+                    due_notes.append(n)
+            head = tk.Frame(todo_holder, bg=BG)
+            head.pack(fill="x", pady=(px(8), px(2)))
+            tk.Label(head, text="当天待办 %d 项" % len(due_notes), bg=BG, fg=ACCENT_C,
+                     font=_font(FS["body"], "bold"), anchor="w").pack(side="left")
+            FlatButton(head, "＋ 新建待办事项", command=new_todo,
+                       width=px(104), height=px(20), bg=TINT_PAGER,
+                       hover=TINT_PAGER_HOVER, fg=ACCENT_C, radius=px(6),
+                       surface=BG, font=_font(FS["tiny"])).pack(side="right")
+            if not due_notes:
+                tk.Label(todo_holder, text="—", bg=BG, fg=SUB,
+                         font=_font(FS["body"]), anchor="w").pack(fill="x", padx=px(8))
+            for n in due_notes:
+                row = tk.Frame(todo_holder, bg=BG)
+                row.pack(fill="x", pady=px(1))
+                dot = tk.Canvas(row, width=px(10), height=px(14), bg=BG, highlightthickness=0)
+                dot.pack(side="left", padx=(px(8), px(4)))
+                dot.create_oval(px(1), px(3), px(9), px(11),
+                                fill=n.get("color") or ACCENT_C, outline="")
+                done = bool(n.get("done"))
+                tk.Label(row, text=str(n.get("text") or ""), bg=BG,
+                         fg=SUB if done else TEXT, font=_font(FS["small"]),
+                         anchor="w").pack(side="left")
+                if done:
+                    tk.Label(row, text="✓", bg=BG, fg=GREEN,
+                             font=_font(FS["small"]), anchor="e").pack(side="right")
+
+        todo_holder = tk.Frame(sc.inner, bg=BG)
+        todo_holder.pack(fill="x")
+        render_todos()
+
+        def fit_popup():
+            if not w.winfo_exists():
+                return
+            sc.bind_wheel()
+            w.update_idletasks()
+            # inner 是 Canvas 的 window item，直接 winfo_reqheight() 经常偏小（Canvas 还没把
+            # window item 高度同步过来），人多时尤其明显，导致窗口被截断。改为遍历每个子控件
+            # 累加真实高度（每个子控件的 winfo_reqheight 是可靠的）。
+            content_h = sc.measure_content()
+            sh = self.winfo_screenheight()
+            top = px(HEAD_H) - 1
+            pad = px(6) + px(8)
+            # 正文区最大可用高度 = 屏幕 82% 减去标题栏 + 四周留白 + 底部圆角留白
+            # （2*w.M 是左右 shadow 边距，必须扣掉，否则列表会高出 body 一个边距而被截断）
+            max_list = int(sh * 0.82) - top - 2 * w.M - BOTTOM_PAD - pad
+            # 列表高度最多占满正文区，超出时 Scrollbar 自然出现
+            list_h = max(px(80), min(content_h, max_list))
+            sc.set_height(list_h)
+            # 显式把滚动域设为真实内容高度：内容超出时滚动条出现、可滚到底；
+            # 内容不多时 scrollregion == 可视高度，滚动条自动隐藏。
+            try:
+                sc.cv.configure(scrollregion=(0, 0, sc._sw - sc._bar_w, content_h))
+            except Exception:
+                pass
+            # 关键修复：把算出的列表高度真正应用到「窗口」上（之前只改了 ScrollBody、
+            # 没改窗口本身，列表被撑高后溢出弹窗被截断）。与 show_batch 一致，直接重设
+            # geometry + body 尺寸并重新绘制圆角。
+            total_h = int(clamp(list_h + pad + top + 2 * w.M + BOTTOM_PAD, px(220), sh * 0.82))
+            x = w.winfo_x()
+            y = clamp(w.winfo_y(), 0, max(0, sh - total_h - 8))
+            w.geometry("%dx%d+%d+%d" % (w.W, total_h, x, y))
+            w.H = total_h
+            w.body.place(x=w.M, y=top + w.M, width=w.W - 2 * w.M,
+                         height=total_h - top - 2 * w.M - BOTTOM_PAD)
+            w._paint()
+
+        fit_popup()
 
     # ------------------------------------------------ 批量查询
     def show_batch(self, text):
@@ -8175,21 +8383,25 @@ class Pet(tk.Tk, RoundWin):
         bar.pack(fill="x", side="bottom", pady=(px(4), px(8)), padx=px(16))
 
         def _fit_list():
-            # 头部固定 + 底部固定，中间留给可滚列表；按剩余空间把列表高度撑满。
+            # 默认按全部事件的实际高度撑开窗口，内容全量显示；
+            # 只有超过屏幕 82% 高度时才退回列表内滚动。
             try:
                 b.update_idletasks()
-                body_h = b.winfo_height()
                 head_h = head.winfo_reqheight()
                 bar_h = bar.winfo_reqheight()
                 bar_block = bar_h + px(4) + px(8)
                 sc_pad = px(2)
-                avail = body_h - head_h - bar_block - sc_pad
-                if avail < px(60):
-                    w.fit_to(head_h + bar_block + px(60) + sc_pad)
-                    b.update_idletasks()
-                    body_h = b.winfo_height()
-                    avail = body_h - head_h - bar_block - sc_pad
-                sc.set_height(int(max(px(60), avail)))
+                content_h = sc.measure_content()
+                want_h = max(px(60), content_h)
+                sc.set_height(int(want_h))
+                w.fit_to(head_h + bar_block + sc_pad + want_h,
+                         pad=px(20), fit_w=True)
+                b.update_idletasks()
+                sc.set_width(max(px(348), w.W - px(32)))
+                avail = b.winfo_height() - head_h - bar_block - sc_pad
+                # fit_to 可能被屏幕高度截断，按最终可用高度再收一次；
+                # 内容装得下时保持原尺寸，不为了填满窗口把行距拉大。
+                sc.set_height(int(max(px(60), min(want_h, avail))))
                 sc.bind_wheel()
             except Exception:
                 pass
@@ -8201,10 +8413,6 @@ class Pet(tk.Tk, RoundWin):
             if full:
                 evs = self.data.people.get(nm, [])
                 lines = [(d, k, d <= self.today) for d, k in evs]
-                tk.Label(sc.inner, text="仅包含当前导入表可见记录：%s" % (
-                    self.data.file_name or "当前出行表"), bg=BG, fg=SUB,
-                    font=_font(FS["tiny"]), anchor="w", wraplength=px(330),
-                    justify="left").pack(fill="x", pady=(px(2), px(4)))
             else:
                 before, after = self.data.plan_of(nm, self.today)
                 lines = [(d, k, True) for d, k in before] + [(d, k, False) for d, k in after]
@@ -8213,7 +8421,28 @@ class Pet(tk.Tk, RoundWin):
                          font=_font(FS["body"])).pack(anchor="w", pady=px(6))
             cur_kind = "depart" if kind != "onduty" else "arrive"
             inserted = False
+            # 完整时间轴：按日期顺序累计相邻事件，到达行显示刚结束的休假天数、
+            # 离开行显示刚结束的在岗天数（第一个事件没有上一段，不显示天数）。
+            # 口径：到达日算在岗、休假开始日也算在岗，故休假=相隔天数-1、在岗=相隔天数+1
+            # （与「上60/休32」制度吻合）。第一个事件没有上一段，不显示天数。
+            last_depart = None
+            last_arrive = None
             for d, k, is_past in lines:
+                if full:
+                    if k == "arrive":
+                        if last_depart:
+                            span = " · 休假%d天" % max(1, (d - last_depart).days - 1)
+                        else:
+                            span = ""
+                        last_arrive = d
+                    else:
+                        if last_arrive:
+                            span = " · 在岗%d天" % ((d - last_arrive).days + 1)
+                        else:
+                            span = ""
+                        last_depart = d
+                else:
+                    span = ""
                 if full and not inserted and d > self.today:
                     tk.Label(sc.inner, text="当前：%s　推算%s（%s）" % (
                         self.today.strftime("%Y-%m-%d"),
@@ -8233,7 +8462,7 @@ class Pet(tk.Tk, RoundWin):
                 dot.pack(side="left", padx=(px(6), 0))
                 dot.create_oval(px(2), px(9), px(9), px(15),
                                 fill=(GREEN if k == "arrive" else ORANGE), outline="")
-                desc = ("到达乍得 · 返岗计划" if k == "arrive" else "离开乍得 · 休假计划") if full else (
+                desc = (("到达" if k == "arrive" else "离开") + span) if full else (
                     "到达 N'Djamena" if k == "arrive" else "离开 N'Djamena")
                 tk.Label(row, text=desc, bg=BG, fg=fg, font=fnt, anchor="w").pack(side="left")
                 gap = (d - self.today).days
@@ -8249,7 +8478,10 @@ class Pet(tk.Tk, RoundWin):
             full = not bool(getattr(self, "_timeline_full", False))
             self._timeline_full = full
             tl_title.config(text="完整时间轴" if full else "出行计划")
-            tl_btn.config(text="返回简版" if full else "查看完整时间轴")
+            # tl_btn 是自绘 FlatButton（Canvas），没有 Tk 的 -text 选项，
+            # 必须走 set_text()；用 config(text=) 会抛 TclError 中断整段回调，
+            # 导致 render_events 不执行、看起来「点击没反应」。
+            tl_btn.set_text("返回简版" if full else "查看完整时间轴")
             render_events()
             b.after_idle(_fit_list)
 
@@ -8534,7 +8766,7 @@ class MiniBar(tk.Toplevel):
         ts = meta.get("loaded_at")
         when = dt.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M") if ts else "—"
         na, nd = self._travel_alerts()
-        s = "今日到达%d人 / 休假%d人\n最近更新：%s" % (len(arr), len(dep), when)
+        s = "今日到达%d人 / 离开%d人\n最近更新：%s" % (len(arr), len(dep), when)
         state = self._travel_state()
         if state == "no_data":
             s += "\n读不到数据"
@@ -8572,7 +8804,7 @@ class MiniBar(tk.Toplevel):
                             fill=SUB, font=_font(FS["small"]))
         self.cv.create_text(cx - px(28), px(34), text="到%d" % len(arr),
                             fill=GREEN, font=_font(FS["head"], "bold"))
-        self.cv.create_text(cx + px(26), px(34), text="休%d" % len(dep),
+        self.cv.create_text(cx + px(26), px(34), text="离%d" % len(dep),
                             fill=ORANGE, font=_font(FS["head"], "bold"))
         # 变更徽标放出行栏右上角；异常红色 !N 按用户口径去掉（数据异常只在检查面板看）
         nd = self._travel_alerts()[1]
@@ -9067,7 +9299,7 @@ def cli():
         dep, arr = d.events_on(day)
         print("\n【%s %s 周%s】" % (label, day, WEEK_CN[day.weekday()]))
         print("  到达(%d)：%s" % (len(arr), "、".join(arr) or "—"))
-        print("  休假(%d)：%s" % (len(dep), "、".join(dep) or "—"))
+        print("  离开(%d)：%s" % (len(dep), "、".join(dep) or "—"))
     return 0
 
 
