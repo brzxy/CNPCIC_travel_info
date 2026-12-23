@@ -1930,7 +1930,7 @@ TINT_PAGER_HOVER = ACCENT
 TINT_FOOT = SOFT_BLUE          # 底部数据源卡（极浅底）
 TINT_FOOT_BD = SOFT_BLUE_BD    # 底部卡描边
 APP_VERSION = "v6"             # 显示在「关于」里，方便确认版本
-APP_BUILD = 2026121503         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
+APP_BUILD = 2026122301         # 构建号：YYYYMMDD+当日两位序号，数值单调递增（每次发新版必须调大）
 UPDATE_OWNER = "brzxy"
 UPDATE_REPO = "CNPCIC_travel_info"
 UPDATE_BRANCH = "main"
@@ -3827,6 +3827,7 @@ class Pet(tk.Tk, RoundWin):
         self._popup = None
         self._drops = []
         self._auto_learn_mark = None
+        self._reset_repeat_notes_done()   # 重复便签跨周期自动恢复未完成
         self._search_job = None
 
         x, y = self.cfg.get("x"), self.cfg.get("y")
@@ -6354,6 +6355,36 @@ class Pet(tk.Tk, RoundWin):
         except Exception:
             pass
 
+    def _reset_repeat_notes_done(self):
+        """重复便签勾选完成后，到下一个到期日自动恢复未完成，重新进入「今日待办」。
+
+        判定依据：done_log 里最近一次完成日期早于今天，且按重复规则今天到期
+        （忽略 done 标志）。当天刚勾选的保持完成，不会当场复活；无 done_log 的
+        老数据不动，避免误改用户主动勾选的历史便签。
+        """
+        today = dt.date.today()
+        changed = False
+        for note in self.cfg.get("notes") or []:
+            if not note.get("done") or not (note.get("repeat") or {}).get("unit"):
+                continue
+            log = note.get("done_log") or []
+            if not log:
+                continue
+            try:
+                last = dt.datetime.strptime(str(log[-1]), "%Y-%m-%d").date()
+            except Exception:
+                continue
+            if last >= today:       # 今天完成：保持已完成，不当天复活
+                continue
+            probe = dict(note)
+            probe["done"] = False
+            if self._note_due_today(probe, today):
+                note["done"] = False
+                note["fired"] = ""
+                changed = True
+        if changed:
+            self.save_cfg()
+
     def _refresh_notes_for_new_day(self):
         """跨天时重建便签/倒计时模块，让「今日待办」按新日期重新过滤。
 
@@ -6365,6 +6396,7 @@ class Pet(tk.Tk, RoundWin):
         td = dt.date.today().isoformat()
         if td == getattr(self, "_notes_day", None):
             return
+        self._reset_repeat_notes_done()
         self._rebuild_modules()          # 内部已按新日期重新过滤并 _render()
         self._fit()
         self._notes_day = td             # 成功后才记下，失败下次 tick 再试
